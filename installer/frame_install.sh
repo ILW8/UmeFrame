@@ -1,0 +1,404 @@
+#!/usr/bin/env bash
+# frame_install.sh - runs ON the Steam Frame (called by install_frame.ps1 over SSH, or by hand).
+# Builds UmeFrame from a source tarball, registers the SteamVR driver with the Frame's own SteamVR,
+# and creates default config files. Never touches system files; everything lives in the user's home.
+#
+#   frame_install.sh install <source.tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <models.tar.gz>]
+#                    [--umetrack-models <models.tar.gz>]
+#                    [--camtap | --no-camtap]   (default: asks whether to turn the camera tap on, if it isn't yet)
+#                    [--hand-glb <name.glb>] [--hand-model <name>]   (a hand model you made, e.g. from your copy of The
+#                    Lab: copied to ~/.config/frame-hand-tracking/hands/; --hand-model sets hand_model in driver.txt)
+#   frame_install.sh install-prebuilt <fht-frame.tar.gz> [same options]
+#       install-prebuilt: a release's ready-built Frame bundle (release/make_frame_bundle.sh): nothing is compiled here,
+#       so cmake and g++ aren't needed on the Frame.
+#       --models picks the tracking models in handtracking.conf (backend = umetrack, umetrack_model = int8 / meta_int8);
+#       left out, the config is kept as it is. --meta-models: Meta's models built on the PC by install_frame.ps1
+#       (docs/meta_runtime/tools/fetch_and_build.py), unpacked into models/umetrack. --umetrack-models: UmeTrack's
+#       models built on the PC by the release installer (tools/umetrack/build_umetrack.py), unpacked there too, so
+#       the tracker can fall back to them if Meta's don't start.
+#   frame_install.sh uninstall [--restart-steamvr]
+#   frame_install.sh camtap-on  [--restart-steamvr]   (opt-in camera-buffer tap in XRService, see docs/CAMTAP.md)
+#   frame_install.sh camtap-off [--restart-steamvr]
+#   frame_install.sh tracker-on    (start fht-trackerd now and at login; needs camtap-on)
+#   frame_install.sh clock-off     (sudo: removes the CPU-clock helper an earlier version's clock-on installed)
+#   frame_install.sh tracker-off
+set -euo pipefail
+
+APP=frame-hand-tracking
+ROOT="$HOME/.local/share/$APP"
+SRC="$ROOT/src"
+BUILD="$ROOT/build"
+DRIVER="$ROOT/driver/fht"          # stable path registered with SteamVR
+CONF="$HOME/.config/$APP"
+HEADERS=/opt/steamvr/tools/hellovr_vulkan_linux/src/openvr/headers
+
+say() { printf '\033[1;36m[fht]\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m[fht] %s\033[0m\n' "$*" >&2; exit 1; }
+
+find_vrpathreg() {
+    for c in /opt/steamvr/bin/vrpathreg.sh /opt/steamvr/bin/linuxarm64/vrpathreg \
+             "$HOME/.local/share/Steam/steamapps/common/SteamVR/bin/vrpathreg.sh"; do
+        [ -x "$c" ] && { echo "$c"; return; }
+    done
+    find /opt/steamvr -maxdepth 4 -name 'vrpathreg*' -type f -perm -u+x 2>/dev/null | head -n1
+}
+
+# Register/unregister via vrpathreg, falling back to editing openvrpaths.vrpath directly.
+register() {  # $1 = adddriver|removedriver
+    local reg; reg=$(find_vrpathreg || true)
+    if [ -n "$reg" ] && "$reg" "$1" "$DRIVER" >/dev/null 2>&1; then
+        say "vrpathreg $1 ok ($reg)"
+        return
+    fi
+    local paths="$HOME/.config/openvr/openvrpaths.vrpath"
+    [ -f "$paths" ] || die "Can't find vrpathreg or $paths"
+    python3 - "$paths" "$1" "$DRIVER" <<'EOF'
+import json, sys
+path, action, driver = sys.argv[1:]
+d = json.load(open(path))
+ext = [p for p in d.get("external_drivers") or [] if p != driver]
+if action == "adddriver":
+    ext.append(driver)
+d["external_drivers"] = ext or None
+json.dump(d, open(path, "w"), indent=2)
+EOF
+    say "updated $paths ($1)"
+}
+
+DROPIN_DIR="$HOME/.config/systemd/user/steamvr.service.d"
+DROPIN="$DROPIN_DIR/fht-camtap.conf"
+CAMTAP_LIB="$ROOT/lib/libfht_camtap.so"
+
+camtap_on() {
+    [ -f "$CAMTAP_LIB" ] || die "camtap library not installed ($CAMTAP_LIB); run install first"
+    # Keep any LD_PRELOAD the service already has (other mods), with ours first.
+    local existing
+    existing=$(systemctl --user show steamvr.service -p Environment --value 2>/dev/null | tr ' ' '\n' | sed -n 's/^LD_PRELOAD=//p' | tr ':' ' ' || true)
+    existing=$(echo "$existing" | tr ' ' '\n' | grep -v 'libfht_camtap.so' | tr '\n' ' ')
+    mkdir -p "$DROPIN_DIR"
+    printf '[Service]\nEnvironment="LD_PRELOAD=%s"\n' "$(echo "$CAMTAP_LIB $existing" | xargs)" > "$DROPIN"
+    systemctl --user daemon-reload
+    say "camtap ON ($DROPIN). Takes effect when SteamVR restarts."
+}
+
+camtap_off() {
+    rm -f "$DROPIN"
+    systemctl --user daemon-reload 2>/dev/null || true
+    say "camtap OFF. Takes effect when SteamVR restarts."
+}
+
+# ---- ONNX Runtime (runs the MediaPipe and UmeTrack models), downloaded on the Frame (never shipped in our repo).
+ORT_VERSION=1.23.1
+ORT_DIR="$ROOT/onnxruntime"
+MODELS_DIR="$ROOT/models"
+NUGET_SHA256=e04551ecddfd42e1922c8cb916f5faf2c229ae5edfe2fe883cc1193c52e16a28
+
+fetch_onnxruntime() {
+    command -v curl >/dev/null || { say "curl missing: the model backends can't be built"; return 0; }
+    if [ ! -f "$ORT_DIR/lib/libonnxruntime.so" ] || [ "$(cat "$ORT_DIR/VERSION" 2>/dev/null)" != "$ORT_VERSION" ]; then
+        say "Downloading ONNX Runtime $ORT_VERSION (aarch64)"
+        local tmp; tmp=$(mktemp -d)
+        local tgz="onnxruntime-linux-aarch64-$ORT_VERSION"
+        if curl -fsSL -o "$tmp/ort.tgz" "https://github.com/microsoft/onnxruntime/releases/download/v$ORT_VERSION/$tgz.tgz" &&
+           tar -xzf "$tmp/ort.tgz" -C "$tmp" && [ -d "$tmp/$tgz/lib" ]; then
+            rm -rf "$ORT_DIR"; mkdir -p "$ORT_DIR"
+            cp -r "$tmp/$tgz/include" "$tmp/$tgz/lib" "$ORT_DIR/"
+        else
+            say "GitHub download failed; trying the NuGet package (larger)"
+            curl -fsSL -o "$tmp/ort.nupkg" \
+                "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/$ORT_VERSION/microsoft.ml.onnxruntime.$ORT_VERSION.nupkg" ||
+                { rm -rf "$tmp"; say "ONNX Runtime download failed: model backends not built"; return 0; }
+            echo "$NUGET_SHA256  $tmp/ort.nupkg" | sha256sum -c --quiet || { rm -rf "$tmp"; die "ONNX Runtime package checksum mismatch"; }
+            rm -rf "$ORT_DIR"; mkdir -p "$ORT_DIR/include" "$ORT_DIR/lib"
+            python3 - "$tmp/ort.nupkg" "$ORT_DIR" <<'PY'
+import sys, zipfile, os
+z = zipfile.ZipFile(sys.argv[1]); out = sys.argv[2]
+for n in z.namelist():
+    if n.startswith("build/native/include/") and not n.endswith("/"):
+        open(os.path.join(out, "include", os.path.basename(n)), "wb").write(z.read(n))
+    if n.startswith("runtimes/linux-arm64/native/") and not n.endswith("/"):
+        open(os.path.join(out, "lib", os.path.basename(n)), "wb").write(z.read(n))
+PY
+            ln -sf libonnxruntime.so "$ORT_DIR/lib/libonnxruntime.so.1"
+        fi
+        echo "$ORT_VERSION" > "$ORT_DIR/VERSION"
+        rm -rf "$tmp"
+    fi
+}
+
+# set_conf <key> <value> [file]: change the key's (uncommented) lines in handtracking.conf (or the file given),
+# or add it at the end.
+set_conf() {
+    local f="${3:-$CONF/handtracking.conf}"
+    if grep -qE "^[[:space:]]*$1[[:space:]]*=" "$f"; then
+        sed -i -E "s|^([[:space:]]*)$1[[:space:]]*=.*|\1$1 = $2|" "$f"
+    else
+        printf '%s = %s\n' "$1" "$2" >> "$f"
+    fi
+}
+
+restart_steamvr() {
+    say "Restarting SteamVR on the Frame..."
+    systemctl --user restart steamvr.service || say "Couldn't restart steamvr.service; restart SteamVR yourself."
+}
+
+cmd=${1:-}
+case "$cmd" in
+install|install-prebuilt)
+    prebuilt=0; [ "$cmd" = install-prebuilt ] && prebuilt=1
+    tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
+    restart=0; models=""; meta_tar=""; ume_tar=""; camtap=ask; hand_glb=""; hand_model=""
+    shift 2
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --restart-steamvr) restart=1 ;;
+            --camtap) camtap=yes ;;
+            --no-camtap) camtap=no ;;
+            --models) models=${2:-}; shift ;;
+            --meta-models) meta_tar=${2:-}; shift ;;
+            --umetrack-models) ume_tar=${2:-}; shift ;;
+            --hand-glb) hand_glb=${2:-}; shift ;;
+            --hand-model) hand_model=${2:-}; shift ;;
+            *) die "unknown option: $1" ;;
+        esac
+        shift
+    done
+    case "$models" in ""|mediapipe|umetrack|meta) ;; *) die "--models must be mediapipe, umetrack or meta" ;; esac
+    [ -z "$meta_tar" ] || [ -f "$meta_tar" ] || die "Meta models package not found: $meta_tar"
+    [ -z "$ume_tar" ] || [ -f "$ume_tar" ] || die "UmeTrack models package not found: $ume_tar"
+    [ -z "$hand_glb" ] || [ -f "$hand_glb" ] || die "Hand model not found: $hand_glb"
+    case "$hand_model" in ""|*[!A-Za-z0-9_.-]*) [ -z "$hand_model" ] || die "--hand-model: letters, digits, _ . - only" ;; esac
+    if [ $prebuilt = 1 ]; then
+        # Release bundle: fht-frame/{VERSION, build/ (programs + driver), src/ (models, configs, scripts), onnxruntime/}
+        say "Unpacking the release bundle"
+        bundle="$ROOT/.bundle"; rm -rf "$bundle"; mkdir -p "$bundle"; tar -xzf "$tarball" -C "$bundle"
+        B="$bundle/fht-frame"
+        [ -f "$B/build/fht/driver.vrdrivermanifest" ] || die "Not a Frame release bundle: $tarball"
+        [ "$(uname -m)" = aarch64 ] || say "Note: this bundle is for the Frame (aarch64), this machine is $(uname -m)"
+        rm -rf "$SRC"; mkdir -p "$SRC"; cp -r "$B/src/." "$SRC/"
+        if [ -d "$B/onnxruntime/lib" ]; then rm -rf "$ORT_DIR"; mkdir -p "$ORT_DIR"; cp -r "$B/onnxruntime/lib" "$ORT_DIR/"; fi
+        BUILD="$B/build"
+        if [ -d "$B/licenses" ]; then rm -rf "$ROOT/licenses"; mkdir -p "$ROOT"; cp -r "$B/licenses" "$ROOT/"; fi
+        say "Release $(cat "$B/VERSION" 2>/dev/null || echo '?')"
+    else
+        command -v cmake >/dev/null && command -v g++ >/dev/null || die "cmake and g++ are needed on the Frame"
+        say "Unpacking source to $SRC"
+        rm -rf "$SRC"; mkdir -p "$SRC"; tar --warning=no-unknown-keyword -xzf "$tarball" -C "$SRC"  # no notes about Windows tar's file flags
+        fetch_onnxruntime
+    fi
+    mkdir -p "$MODELS_DIR"
+    if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
+        mkdir -p "$MODELS_DIR/mediapipe"
+        cp "$SRC"/third_party/mediapipe/*.onnx "$SRC/third_party/mediapipe/LICENSE" "$MODELS_DIR/mediapipe/"
+    fi
+    if ls "$SRC"/third_party/umetrack/*.onnx >/dev/null 2>&1; then  # UmeTrack (Meta, CC BY-NC 4.0)
+        mkdir -p "$MODELS_DIR/umetrack"
+        cp "$SRC"/third_party/umetrack/*.onnx "$SRC/third_party/umetrack/LICENSE" "$MODELS_DIR/umetrack/" 2>/dev/null || true
+        # its own name, so it doesn't replace Meta's hand_model.json
+        if [ -f "$SRC/third_party/umetrack/hand_model.json" ]; then
+            cp "$SRC/third_party/umetrack/hand_model.json" "$MODELS_DIR/umetrack/umetrack_hand_model.json"
+        fi
+    fi
+    if [ -n "$ume_tar" ]; then  # UmeTrack's models, built on the PC from Meta's public release (CC BY-NC 4.0)
+        mkdir -p "$MODELS_DIR/umetrack"
+        tar -xzf "$ume_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $ume_tar"
+        rm -f "$ume_tar"
+        say "UmeTrack's models installed in $MODELS_DIR/umetrack"
+    fi
+
+    if [ -n "$meta_tar" ]; then  # Meta's models, built on the PC from firmware the user chose (private: Meta's weights)
+        mkdir -p "$MODELS_DIR/umetrack"
+        tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
+        chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/det_v81*.onnx "$MODELS_DIR"/umetrack/mg_v32*.onnx \
+            "$MODELS_DIR"/umetrack/emm_v1*.onnx 2>/dev/null || true
+        rm -f "$meta_tar"
+        say "Meta's models installed in $MODELS_DIR/umetrack"
+    fi
+
+    if [ "$models" = meta ]; then  # check before building, so a missing model stops the install early
+        ls "$MODELS_DIR"/umetrack/fwdpe_1view_int8.onnx "$MODELS_DIR"/umetrack/fwdpe_2view_int8.onnx \
+            "$MODELS_DIR"/umetrack/fwdpe_scale_int8.onnx >/dev/null 2>&1 ||
+            die "Meta's models aren't installed in $MODELS_DIR/umetrack (build them on the PC: the release installer, or install_frame.ps1 -Models meta)"
+    fi
+
+    if [ $prebuilt = 0 ]; then
+    say "Building (this takes a minute on the Frame)"
+    # The Frame's own SteamVR header only if it has pose components (the laser on /pose/tip); the one shipped with
+    # hellovr is older and built a driver without them (2026-12-01). Otherwise CMake downloads a current one. Always
+    # passed, so an older choice left in the build's CMake cache doesn't stick.
+    hdr_arg=(-DOPENVR_INCLUDE_DIR=)
+    grep -q CreatePoseComponent "$HEADERS/openvr_driver.h" 2>/dev/null && hdr_arg=(-DOPENVR_INCLUDE_DIR="$HEADERS")
+    cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR="$ORT_DIR" "${hdr_arg[@]}" | grep -i "model backends" || true
+    # A failed build must stop here: otherwise the previous programs would be installed again as if new.
+    if ! cmake --build "$BUILD" -j"$(nproc)" > "$BUILD/build.log" 2>&1; then
+        grep -E "error|warning" "$BUILD/build.log" || true
+        die "Build failed (see above, full log: $BUILD/build.log); nothing was installed"
+    fi
+    grep -E "warning" "$BUILD/build.log" || true
+    [ -f "$BUILD/fht/driver.vrdrivermanifest" ] || die "Build failed (no driver produced)"
+    "$BUILD/fht_tests" >/dev/null || die "Unit tests failed on the Frame"
+    say "Build OK, tests passed"
+    fi
+
+    mkdir -p "$ROOT/driver" "$ROOT/bin"
+    rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
+    cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
+    for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check; do
+        [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
+    done
+    if [ -f "$BUILD/fht_camtest" ]; then
+        # fht_handview runs whenever SteamVR does (the driver starts it), so it and the libopenvr_api.so it has loaded
+        # are copied to a temp name and renamed into place: copying over them fails ("Text file busy") or breaks the
+        # running copy. Then the running one is stopped and the driver starts the new one within a second or two.
+        for f in fht_camtest libopenvr_api.so fht_handview; do
+            [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$ROOT/bin/.$f.new" && mv -f "$ROOT/bin/.$f.new" "$ROOT/bin/$f"
+        done
+        pkill -x fht_handview 2>/dev/null && say "Restarted the hand model (fht_handview)" || true
+    fi
+    if [ -f "$BUILD/libfht_camtap.so" ]; then
+        mkdir -p "$ROOT/lib"
+        # Copy to a temp name and rename, so a running XRService keeps its mapped copy intact.
+        cp "$BUILD/libfht_camtap.so" "$ROOT/lib/.libfht_camtap.so.new" && mv -f "$ROOT/lib/.libfht_camtap.so.new" "$CAMTAP_LIB"
+        cp "$BUILD/fht_camtap_dump" "$ROOT/bin/"
+    fi
+    if [ -f "$BUILD/fht-trackerd" ]; then
+        # Rename into place so a running daemon keeps its copy; the service picks up the new one on restart.
+        cp "$BUILD/fht-trackerd" "$ROOT/bin/.fht-trackerd.new" && mv -f "$ROOT/bin/.fht-trackerd.new" "$ROOT/bin/fht-trackerd"
+        mkdir -p "$HOME/.config/systemd/user"
+        cp "$SRC/installer/systemd/fht-trackerd.service" "$HOME/.config/systemd/user/"
+        systemctl --user daemon-reload 2>/dev/null || true
+        # Start with the headset from now on (disarm with enabled = 0 in handtracking.conf, or
+        # systemctl --user disable --now fht-trackerd to stop it starting).
+        systemctl --user enable fht-trackerd 2>/dev/null || say "Couldn't enable fht-trackerd; start it yourself"
+        if systemctl --user is-active --quiet fht-trackerd 2>/dev/null; then
+            systemctl --user restart fht-trackerd && say "Restarted fht-trackerd"
+        else
+            systemctl --user start fht-trackerd && say "Started fht-trackerd (it now starts with the headset)"
+        fi
+    fi
+    if [ -f "$BUILD/fht_settings" ]; then
+        # The settings page: an app opened when wanted (it opens as a window in the SteamVR dashboard and quits with its
+        # Close button), listed with the system's apps. Earlier versions ran it as a service with SteamVR: removed.
+        if [ -f "$HOME/.config/systemd/user/fht-settings.service" ]; then
+            systemctl --user disable --now fht-settings 2>/dev/null || true
+            rm -f "$HOME/.config/systemd/user/fht-settings.service"
+            systemctl --user daemon-reload 2>/dev/null || true
+        fi
+        cp "$BUILD/fht_settings" "$ROOT/bin/.fht_settings.new" && mv -f "$ROOT/bin/.fht_settings.new" "$ROOT/bin/fht_settings"
+        mkdir -p "$ROOT/share"; rm -rf "$ROOT/share/fht_settings"; cp -r "$BUILD/fht_settings_assets" "$ROOT/share/fht_settings"
+        mkdir -p "$HOME/.local/share/applications"
+        cat > "$HOME/.local/share/applications/fht-settings.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=UmeFrame
+Comment=Hand tracking settings (opens in the SteamVR dashboard)
+Exec=$ROOT/bin/fht_settings
+Icon=$ROOT/share/fht_settings/icon.png
+Terminal=false
+Categories=Settings;
+DESKTOP
+        say "Settings page: UmeFrame in your apps (or run $ROOT/bin/fht_settings); it opens in the SteamVR dashboard"
+    fi
+    if [ -f "$SRC/tools/frame_cams.sh" ]; then
+        install -m 755 "$SRC/tools/frame_cams.sh" "$ROOT/bin/frame_cams.sh"
+        install -m 755 "$SRC/tools/frame_cam4_test.sh" "$ROOT/bin/frame_cam4_test.sh"
+        install -m 755 "$SRC/tools/frame_calib_probe.sh" "$ROOT/bin/frame_calib_probe.sh"
+    fi
+
+    mkdir -p "$CONF"
+    [ -f "$CONF/driver.txt" ] || cp "$SRC/drivers/steamvr/driver.example.txt" "$CONF/driver.txt"
+    [ -f "$CONF/handtracking.conf" ] || cp "$SRC/config/handtracking.example.conf" "$CONF/handtracking.conf"
+    say "Config: $CONF (existing files kept)"
+    if [ -n "$hand_glb" ]; then  # the user's own model (e.g. from their copy of The Lab): stays on this headset
+        mkdir -p "$CONF/hands"
+        install -m 600 "$hand_glb" "$CONF/hands/$(basename "$hand_glb")" && rm -f "$hand_glb"
+        say "Hand model file: $CONF/hands/$(basename "$hand_glb")"
+    fi
+    if [ -n "$hand_model" ]; then
+        set_conf hand_model "$hand_model" "$CONF/driver.txt"
+        say "Hand model: $hand_model (hand_model in driver.txt; applies live)"
+    fi
+    if [ "$models" = mediapipe ]; then
+        set_conf backend mediapipe
+        say "Tracking models: MediaPipe (backend = mediapipe)"
+    elif [ -n "$models" ]; then
+        ume="$MODELS_DIR/umetrack"
+        if [ "$models" = meta ]; then
+            set_conf backend umetrack
+            set_conf umetrack_model meta_int8
+            say "Tracking models: Meta's (backend = umetrack, umetrack_model = meta_int8)"
+            ls "$ume"/umetrack_1view_int8.onnx >/dev/null 2>&1 && say "  (UmeTrack is installed too: used if Meta's don't start)"
+        else
+            ls "$ume"/umetrack_1view_int8.onnx >/dev/null 2>&1 && { [ -f "$ume/umetrack_hand_model.json" ] || [ -f "$ume/hand_model.json" ]; } ||
+                say "Note: UmeTrack's models aren't in $ume yet (the release installer builds them; or third_party/umetrack/README.md)"
+            set_conf backend umetrack
+            set_conf umetrack_model int8
+            say "Tracking models: UmeTrack (backend = umetrack, umetrack_model = int8)"
+        fi
+    fi
+
+    # The camera tap (docs/CAMTAP.md): hand tracking gets its camera frames through it. It loads into SteamVR's
+    # camera service, so it's the user's call: asked here (Enter = yes), or --camtap / --no-camtap.
+    if [ -f "$DROPIN" ]; then
+        say "Camera tap: already on"
+    else
+        ans=""
+        case "$camtap" in
+            yes) ans=y ;;
+            no) ans=n ;;
+            *) if [ -t 0 ]; then
+                   printf '[fht] Hand tracking reads the cameras through a small hook (camtap) in SteamVR'"'"'s camera service.\n'
+                   printf '      It only watches the camera frames and changes nothing (docs/CAMTAP.md); undo any time with\n'
+                   printf '      bash %s camtap-off --restart-steamvr\n' "$0"
+                   read -r -p "[fht] Turn the camera tap on now? [Y/n] " ans
+                   ans=${ans:-y}
+               fi ;;
+        esac
+        case "$ans" in
+            [Yy]*) camtap_on ;;
+            *) say "Camera tap left off: hand tracking gets no camera frames until you run: bash $0 camtap-on --restart-steamvr" ;;
+        esac
+    fi
+
+    register adddriver
+    [ $prebuilt = 1 ] && rm -rf "$ROOT/.bundle"
+    say "Installed. Driver: $DRIVER"
+    say "Test: $ROOT/bin/fht_fakehand 127.0.0.1 --mode dashboard"
+    [ "$restart" = 1 ] && restart_steamvr || say "Restart SteamVR on the Frame to load the driver."
+    ;;
+clock-off)
+    # Removes the CPU-clock helper an earlier version installed with clock-on (no longer used).
+    sudo systemctl disable --now fht-cpu-clock.service 2>/dev/null || true
+    sudo rm -f /etc/systemd/system/fht-cpu-clock.service && sudo systemctl daemon-reload
+    say "Removed. Reboot to reset the CPU minimum-clock permissions."
+    ;;
+camtap-on)
+    camtap_on
+    [ "${2:-}" = "--restart-steamvr" ] && restart_steamvr || true
+    ;;
+camtap-off)
+    camtap_off
+    [ "${2:-}" = "--restart-steamvr" ] && restart_steamvr || true
+    ;;
+tracker-on)
+    systemctl --user daemon-reload
+    systemctl --user enable --now fht-trackerd && say "fht-trackerd running. Log: journalctl --user -u fht-trackerd -f"
+    ;;
+tracker-off)
+    systemctl --user disable --now fht-trackerd 2>/dev/null || true
+    say "fht-trackerd stopped"
+    ;;
+uninstall)
+    systemctl --user disable --now fht-trackerd fht-settings 2>/dev/null || true  # fht-settings: older versions' service
+    rm -f "$HOME/.config/systemd/user/fht-trackerd.service" "$HOME/.config/systemd/user/fht-settings.service" \
+          "$HOME/.local/share/applications/fht-settings.desktop"
+    camtap_off
+    register removedriver || true
+    rm -rf "$ROOT"
+    say "Removed $ROOT (config in $CONF kept)"
+    [ "${2:-}" = "--restart-steamvr" ] && restart_steamvr || true
+    ;;
+*)
+    die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"
+    ;;
+esac

@@ -1,0 +1,13 @@
+[Unit]
+Description=UmeFrame daemon (camera frames -> hand tracking -> SteamVR drivers)
+After=steamvr.service
+
+[Service]
+ExecStart=%h/.local/share/frame-hand-tracking/bin/fht-trackerd
+Restart=on-failure
+RestartSec=3
+# Inference runs on the efficiency/performance cores, not the prime core SteamVR uses (tuned later).
+Nice=5
+
+[Install]
+WantedBy=default.target
