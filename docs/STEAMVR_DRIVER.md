@@ -42,6 +42,12 @@ it has to use those.
   pinch); then standalone VRChat got no hands, since SteamVR only made it a Frame controller binding and nothing
   translated that to ours. Dashboard pinch works with the remapping now (Minty, 12-01), and the Frame controller layout
   was added.
+- **Steam Link's client on the Frame** (`vrlink.client`) is itself a SteamVR app with Index (`knuckles`) bindings. With
+  the remapping it got our hands translated from Index, and the Index layout's `simulate_controller_type` +
+  `simulate_HMD` made it report an Index headset and Knuckles to the PC (2026-12-02): the PC no longer knew it was a
+  Frame (no dashboard merging or desktop view). Both profiles now give `vrlink.client` its own binding
+  (`legacy_bindings_fht_hand.json`), so nothing is remapped for it: it sees `fht_hand`, the PC refuses just that, and
+  the headset stays a Frame. Our hands reach the PC over our own link either way.
 - **Plain** (`input_profile = plain`): `fht_hand_profile.json`, our dashboard bindings and The Lab's only.
 - **SteamVR Home** uses its own generic binding (`tools/steamvr_environments/game/steamtours/cfg/bindings_generic.json`)
   for unknown controllers. It binds the skeleton (`/actions/global/in/handskeletonleft|right`), but Home draws its
