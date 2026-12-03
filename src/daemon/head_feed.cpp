@@ -91,7 +91,16 @@ bool HeadFeed::pc_streaming() const {
     return (at != 0 && now - at < 2'000'000'000) || pc_address(5'000'000'000) != 0;
 }
 
-uint8_t HeadFeed::pc_controllers() const { return pc_streaming() ? pc_ctl_.load() : 0; }
+// Only from the PC's current head poses: its announcements alone (a new session's first ~second) would otherwise
+// report the previous session's controllers. A tester's Frame was told "the PC has both controllers" for 0.8 s at a
+// stream start when the restarted PC had none (2026-12-03), which in streaming_hands = controllers would have let
+// the hands take their roles just as Steam Link looked.
+uint8_t HeadFeed::pc_controllers() const {
+    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch()).count();
+    int64_t at = pc_pose_at_.load();
+    return at != 0 && now - at < 2'000'000'000 ? pc_ctl_.load() : 0;
+}
 
 std::string HeadFeed::clock_note() const {
     std::lock_guard<std::mutex> l(m_);
