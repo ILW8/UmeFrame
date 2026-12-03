@@ -42,6 +42,14 @@ it has to use those.
   pinch); then standalone VRChat got no hands, since SteamVR only made it a Frame controller binding and nothing
   translated that to ours. Dashboard pinch works with the remapping now (Minty, 12-01), and the Frame controller layout
   was added.
+- **VRChat (`steam.app.438100`) gets its own binding: hand position and the two skeletons only.** VRChat's guide for
+  hand-tracking drivers (creators.vrchat.com, "SteamVR Skeletal Hand Tracking Driver Guide") says it works out
+  pinches and gestures from a fully tracked skeleton itself, doesn't support controller emulation, and warns that
+  extra buttons tied to hand tracking cause double clicks. Before this (2026-12-03) VRChat went through the Index
+  remap, so our pinch buttons doubled up with its own.
+- **The remap no longer pretends the headset is an Index** (`simulate_HMD` off for the Index and Touch layouts,
+  2026-12-03). It broke the Frame's identity through Steam Link (12-02) and misreports the hardware to games;
+  controller and render-model emulation stay on for old games.
 - **Steam Link's client on the Frame** (`vrlink.client`) is itself a SteamVR app with Index (`knuckles`) bindings. With
   the remapping it got our hands translated from Index, and the Index layout's `simulate_controller_type` +
   `simulate_HMD` made it report an Index headset and Knuckles to the PC (2026-12-02): the PC no longer knew it was a

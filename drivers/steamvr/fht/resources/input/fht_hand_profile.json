@@ -145,6 +145,10 @@
       "binding_url": "steam_app_450390_bindings_fht_hand.json"
     },
     {
+      "app_key": "steam.app.438100",
+      "binding_url": "steam_app_438100_bindings_fht_hand.json"
+    },
+    {
       "app_key": "vrlink.client",
       "binding_url": "legacy_bindings_fht_hand.json"
     }

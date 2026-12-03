@@ -23,7 +23,7 @@ PC games streamed to the Frame with Steam Link.
 
 | Where | What you get |
 |---|---|
-| PC games streamed to the Frame (Steam Link) | Full hands. Games that read SteamVR's finger tracking (Half-Life: Alyx, The Lab and others) get your fingers; every game gets pinches as controller buttons. |
+| PC games streamed to the Frame (Steam Link) | Full hands. Games that read SteamVR's finger tracking (Half-Life: Alyx, The Lab and others) get your fingers; other games get pinches as controller buttons. VRChat reads your fingers directly and does its own pinches and gestures. |
 | SteamVR games running on the Frame | The same as on the PC. |
 | Standalone OpenXR games on the Frame (including Android ones) | Pinches as Frame controller buttons. Finger tracking only if the game asks SteamVR for hand tracking; most don't yet (VRChat's Frame build doesn't). |
 | Quest ports that use Meta's own hand tracking add-ons | No hands: those add-ons aren't available on SteamVR. |
