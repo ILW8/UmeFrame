@@ -20,6 +20,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 #ifndef _WIN32
 #include <csignal>
@@ -482,11 +483,11 @@ public:
             p.result = vr::TrackingResult_Running_OK;
 
             for (int i = 0; i < 4; ++i) {
-                in->UpdateScalarComponent(pinch_value_[i], w->pinch[i], 0);
-                in->UpdateBooleanComponent(pinch_click_[i], (w->buttons & (1 << i)) != 0, 0);
+                send_scalar(pinch_value_[i], w->pinch[i]);
+                send_bool(pinch_click_[i], (w->buttons & (1 << i)) != 0);
             }
-            in->UpdateScalarComponent(grip_value_, w->grip, 0);
-            in->UpdateBooleanComponent(grip_click_, (w->buttons & wire::kGrip) != 0, 0);
+            send_scalar(grip_value_, w->grip);
+            send_bool(grip_click_, (w->buttons & wire::kGrip) != 0);
             // Passthrough (both hands' open-palm pinches; the tracker sets it on the right hand only): a 100 ms press
             // of the hand's own passthrough input, which our compositor bindings map to ToggleRoomView. (Not the
             // system button's double press, as the Frame controller does it: its first click also toggled the
@@ -501,9 +502,9 @@ public:
             }
             last_pt_ = pt;
             if (pt_active_ && tnow - pt_start_ >= std::chrono::milliseconds(100)) pt_active_ = false;
-            in->UpdateBooleanComponent(passthrough_click_, pt_active_, 0);
+            send_bool(passthrough_click_, pt_active_);
             bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
-            in->UpdateBooleanComponent(system_click_, sys, 0);
+            send_bool(system_click_, sys);
             update_gestures(w->gestures);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
             last_system_ = sys;
@@ -538,13 +539,13 @@ public:
             p.poseIsValid = false;
             p.result = vr::TrackingResult_Running_OutOfRange;
             for (int i = 0; i < 4; ++i) {
-                in->UpdateScalarComponent(pinch_value_[i], 0, 0);
-                in->UpdateBooleanComponent(pinch_click_[i], false, 0);
+                send_scalar(pinch_value_[i], 0);
+                send_bool(pinch_click_[i], false);
             }
-            in->UpdateScalarComponent(grip_value_, 0, 0);
-            in->UpdateBooleanComponent(grip_click_, false, 0);
-            in->UpdateBooleanComponent(system_click_, false, 0);
-            in->UpdateBooleanComponent(passthrough_click_, false, 0);
+            send_scalar(grip_value_, 0);
+            send_bool(grip_click_, false);
+            send_bool(system_click_, false);
+            send_bool(passthrough_click_, false);
             pt_active_ = false;
             if (debug_view_ && debug_was_valid_) send_debug(false, {}, {}, {});
             update_gestures(0);
@@ -565,7 +566,6 @@ public:
             prio_current_ = prio;
             auto c = vr::VRProperties()->TrackedDeviceToPropertyContainer(id_);
             vr::VRProperties()->SetInt32Property(c, vr::Prop_ControllerHandSelectionPriority_Int32, prio);
-            vr::VRServerDriverHost()->VendorSpecificEvent(id_, vr::VREvent_TrackedDeviceRoleChanged, {}, 0);
             ++role_changes_;
             log("%s %s the %s-hand role (priority %d%s; %d role changes so far, SteamVR breaks input after ~180)",
                 serial(), hold_role ? "takes" : "gives back", side_ == Side::Left ? "left" : "right", prio,
@@ -1049,6 +1049,27 @@ private:
     vr::VRInputComponentHandle_t grip_value_{}, grip_click_{}, system_click_{}, passthrough_click_{}, skeleton_{};
     vr::VRInputComponentHandle_t tap_click_{}, swipe_x_{}, swipe_y_{}, swipe_click_{}, swipe_touch_{};
     uint8_t last_gestures_ = 0;
+    // Inputs go to SteamVR only when they change (SteamVR keeps the last value). Steam Link on the Frame logs a
+    // line for every input update of a device type it can't forward ("Unsupported Prop_ControllerType_String"):
+    // re-sending all ~19 inputs per camera frame made ~1150 lines a second, which rolled vrlink.txt over within
+    // a minute and broke apps that read it (Babble's Steam Link detection, 2026-12-02).
+    std::unordered_map<vr::VRInputComponentHandle_t, float> sent_;
+    // Analog values (pinch strengths, grip) wobble a little every frame: skip steps under 2%, but always send
+    // 0 and 1 so a full press or release is never held back.
+    void send_scalar(vr::VRInputComponentHandle_t h, float v) {
+        auto it = sent_.find(h);
+        if (it != sent_.end() && (it->second == v || (std::fabs(v - it->second) < 0.02f && v > 0.0f && v < 1.0f)))
+            return;
+        sent_[h] = v;
+        vr::VRDriverInput()->UpdateScalarComponent(h, v, 0);
+    }
+    void send_bool(vr::VRInputComponentHandle_t h, bool b) {
+        float v = b ? 1.0f : 0.0f;
+        auto it = sent_.find(h);
+        if (it != sent_.end() && it->second == v) return;
+        sent_[h] = v;
+        vr::VRDriverInput()->UpdateBooleanComponent(h, b, 0);
+    }
     float swipe_accel_s_ = 0, swipe_accel_start_ = 0.4f;
     std::chrono::steady_clock::time_point swipe_since_{};
 public:
@@ -1073,12 +1094,12 @@ private:
             x *= v;
             y *= v;
         }
-        in->UpdateBooleanComponent(tap_click_, (g & wire::kThumbTap) != 0, 0);
-        in->UpdateScalarComponent(swipe_x_, x, 0);
-        in->UpdateScalarComponent(swipe_y_, y, 0);
+        send_bool(tap_click_, (g & wire::kThumbTap) != 0);
+        send_scalar(swipe_x_, x);
+        send_scalar(swipe_y_, y);
         bool point = (g & wire::kIndexPoint) != 0;
-        in->UpdateBooleanComponent(swipe_click_, point, 0);
-        in->UpdateBooleanComponent(swipe_touch_, point, 0);
+        send_bool(swipe_click_, point);
+        send_bool(swipe_touch_, point);
         uint8_t fresh = g & ~last_gestures_ & ~wire::kIndexPoint;
         if (fresh)
             log("%s microgesture:%s%s%s%s%s", serial(), (fresh & wire::kThumbTap) ? " tap (a)" : "",
