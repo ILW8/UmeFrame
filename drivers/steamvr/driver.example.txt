@@ -97,6 +97,15 @@ no_data_release_ms = 3000
 # controller, so controllers turned on at any time work on the PC; hands still work in games and the PC's dashboard,
 # but the Frame's own windows need a controller while streaming.
 streaming_hands = frame
+
+# BFR compatibility (the Frame only; 0 = off, default). Babble Frame Runtime finds the PC from Steam Link's log, and
+# while a PC game streams Steam Link logs a line for our hands every frame, so the log rolls over and Babble loses
+# the PC. With 1, the hands step out of their roles on the Frame while streaming with the dashboard closed (games on
+# the PC still get them from the PC's driver); the dashboard gesture brings them back to open it. Cost: each
+# dashboard visit by hand gesture is a few role changes, and SteamVR breaks input after ~185 a session (about 40
+# visits; restart SteamVR to reset). Opening it with a controller button costs nothing. Alternative: give Babble
+# the PC's address by hand.
+bfr_compat = 0
 # PC only: also check controllers connected to the PC itself. Off by default: over Steam Link the PC's controllers
 # are Steam Link's copies, which freeze when you put the controller down and look "held" forever.
 pc_detect_controllers = false

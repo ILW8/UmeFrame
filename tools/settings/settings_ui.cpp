@@ -267,6 +267,12 @@ struct Page::Impl {
                                                     : "Hands work in the Frame's own windows; controllers must be on before you stream",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
+                // bfr_compat (driver.txt): hands step out of their roles while streaming with the dashboard closed,
+                // so Steam Link stops filling its log (Babble Frame Runtime reads it to find the PC).
+                rows.push_back(toggle("bfr_compat", "BFR compatibility",
+                                      "For Babble Frame Runtime. While streaming, opening the dashboard by hand is limited to "
+                                      "about 40 times a session (by controller: no limit)",
+                                      flag(File::Driver, "bfr_compat", false)));
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
                 std::string ab = value(File::Tracker, "aim_hand_blend", "0.2");
                 double abv = std::atof(ab.c_str());
@@ -298,7 +304,7 @@ struct Page::Impl {
 
     File file_of(const std::string& key) const {
         static const char* const kDriver[] = {"hand_model", "hand_color", "hand_model_when", "debug_skeleton",
-                                              "streaming_hands"};
+                                              "streaming_hands", "bfr_compat"};
         for (const char* k : kDriver)
             if (key == k) return File::Driver;
         return File::Tracker;

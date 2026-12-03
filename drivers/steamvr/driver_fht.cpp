@@ -286,6 +286,9 @@ public:
     // each SteamVR toggles its own dashboard: once they disagree (one closed some other way), every gesture opens
     // one and closes the other. The Frame draws the dashboard you see, so by default only the Frame sends it.
     void set_system_button(bool on) { system_button_ = on; }
+    // BFR compatibility: -1 = the gesture's own system click, 0 = held back, 1 = pressed (see RunFrame).
+    void force_system(int f) { sys_force_ = f; }
+    void set_bfr_out(bool out) { bfr_out_ = out; }
     void set_priorities(int tracked, int lost) {
         prio_tracked_ = tracked;
         prio_lost_ = lost;
@@ -330,7 +333,7 @@ public:
         {
             // Dropout watch: log each gap over 200 ms with why the hand wasn't shown.
             auto t = std::chrono::steady_clock::now();
-            const char* why = yield ? "controller in this hand" : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
+            const char* why = yield ? (bfr_out_ ? "stepped out (BFR compatibility)" : "controller in this hand") : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
                                                                         : "headset pose not valid";
             if (!tracked && was_tracked_) { gap_start_ = t; gap_why_ = why; }
             if (tracked && !was_tracked_ && gap_start_ != std::chrono::steady_clock::time_point{}) {
@@ -503,7 +506,7 @@ public:
             last_pt_ = pt;
             if (pt_active_ && tnow - pt_start_ >= std::chrono::milliseconds(100)) pt_active_ = false;
             send_bool(passthrough_click_, pt_active_);
-            bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
+            bool sys = system_button_ && (sys_force_ >= 0 ? sys_force_ == 1 : (w->buttons & wire::kSystem) != 0);
             send_bool(system_click_, sys);
             update_gestures(w->gestures);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
@@ -990,7 +993,8 @@ private:
     bool shown_known_ = false, shown_dash_ = false, shown_game_ = false;
     std::string last_pose_why_;
     std::string render_model_ = "{fht}fht_hand_invisible";
-    bool last_system_ = false, system_button_ = true;
+    bool last_system_ = false, system_button_ = true, bfr_out_ = false;
+    int sys_force_ = -1;
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
     bool tip_ok_ = false;
     bool last_pt_ = false, pt_active_ = false;  // passthrough press (in update)
@@ -1222,6 +1226,7 @@ public:
             if (ev.eventType == vr::VREvent_DashboardActivated || ev.eventType == vr::VREvent_DashboardDeactivated) {
                 bool open = ev.eventType == vr::VREvent_DashboardActivated;
                 log("dashboard %s", open ? "opened" : "closed");
+                ev_dash_ = open;
                 for (auto& h : hands_)
                     if (h) h->set_dashboard(open);
             }
@@ -1488,10 +1493,64 @@ public:
                         own_held_[s] ? "" : " (reported by the Frame)", side);
             }
         }
+        bfr_compat(now, fresh ? &pkt : nullptr, yield);
         for (int s = 0; s < 2; ++s)
             if (hands_[s])
                 hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd, pkt.timestamp_ns, yield[s],
                                   have_ahead && ahead.hands[s].tracked ? &ahead.hands[s] : nullptr, ahead.timestamp_ns);
+    }
+
+    // BFR compatibility (bfr_compat = 1; the Frame only). While a PC game streams, Steam Link reads whatever holds
+    // each hand role on the Frame every frame and logs "Unsupported Prop_ControllerType_String fht_hand" for ours
+    // (~1150 lines a second), so vrlink.txt rolls over within minutes and Babble Frame Runtime, which finds the PC
+    // from that file's UDPServerAddresses line, loses it (2026-12-02/03; showing Steam Link our hands as Frame
+    // controllers through its binding didn't stop it). With this on, our hands step out of their roles while
+    // streaming with the dashboard closed. The dashboard gesture brings them back first, holding its own click back,
+    // and one press goes out once they hold their roles; they step out again a second after the dashboard closes.
+    // Every step in or out is a role change, and SteamVR breaks input after ~185, hence off by default.
+    void bfr_compat(std::chrono::steady_clock::time_point now, const wire::Packet* pkt, bool yield[2]) {
+        using std::chrono::milliseconds;
+        if (pkt) bfr_streaming_ = (pkt->flags & wire::kPcStreaming) != 0;
+        bool dash = st_known_ ? st_dash_ : ev_dash_;
+        if (dash) bfr_dash_seen_ = now, bfr_wake_until_ = {};
+        if (pkt) {
+            int side = -1;
+            for (int s = 0; s < 2; ++s)
+                if (pkt->hands[s].buttons & wire::kSystem) side = s;
+            bool sys = side >= 0;
+            if (sys && !bfr_sys_last_ && bfr_out_) {
+                bfr_wake_until_ = now + std::chrono::seconds(5);
+                bfr_press_side_ = side;
+                log("BFR compatibility: dashboard gesture (%s hand), so the hands take their roles back to open it",
+                    side ? "right" : "left");
+            }
+            bfr_sys_last_ = sys;
+        }
+        bool out = bfr_compat_ && on_frame_ && bfr_streaming_ && !no_data_ && now - bfr_dash_seen_ > milliseconds(1000) &&
+                   now >= bfr_wake_until_;
+        if (out != bfr_out_) {
+            bfr_out_ = out;
+            bfr_changed_ = now;
+            log(out ? "BFR compatibility: streaming with the dashboard closed, so the hands step out of their roles"
+                    : "BFR compatibility: the hands take their roles back (%s)",
+                !bfr_compat_ ? "setting off" : !bfr_streaming_ ? "not streaming" : dash ? "dashboard open"
+                                                                                       : "dashboard gesture");
+        }
+        // The gesture's own click is held back while the hand steps in (SteamVR hasn't given it the role yet);
+        // one 150 ms press goes out once it has held the role for 300 ms.
+        int force = -1;
+        if (bfr_press_side_ >= 0 && !bfr_out_) {
+            auto in_for = now - bfr_changed_;
+            if (in_for < milliseconds(300)) force = 0;
+            else if (in_for < milliseconds(450)) force = 1;
+            else bfr_press_side_ = -1;
+        }
+        for (int s = 0; s < 2; ++s) {
+            if (!hands_[s]) continue;
+            hands_[s]->force_system(s == bfr_press_side_ ? force : -1);
+            hands_[s]->set_bfr_out(bfr_out_ && !yield[s]);
+            yield[s] = yield[s] || bfr_out_;
+        }
     }
 
     // Controllers and hands together, per hand (rules in output/controller_handover.h): finds each side's
@@ -1585,6 +1644,7 @@ private:
         no_data_release_ms_ = std::max(500, cfg_.get_int("no_data_release_ms", 3000));
         streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
+        bfr_compat_ = cfg_.get_bool("bfr_compat", false);
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
         use_room_space_ = cfg_.get_bool("use_room_space_hands", true);
         pc_detect_controllers_ = cfg_.get_bool("pc_detect_controllers", false);
@@ -1883,12 +1943,14 @@ private:
             if (n != sizeof(sp) || sp.magic != debugview::kStateMagic || sp.version != 1 || from != 0x7F000001) continue;
             got = true;
             state_heard_ = now;
+            st_known_ = true, st_dash_ = sp.dashboard != 0;
             for (auto& h : hands_)
                 if (h) h->set_shown(true, sp.dashboard != 0, sp.game != 0);
         }
         // Quiet for a second (fht_handview quit, or isn't running): back to the events.
         if (!got && state_heard_ != std::chrono::steady_clock::time_point{} && now - state_heard_ > std::chrono::seconds(1)) {
             state_heard_ = {};
+            st_known_ = false;
             for (auto& h : hands_)
                 if (h) h->set_shown(false, false, false);
         }
@@ -1898,6 +1960,11 @@ private:
     }
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
+    // BFR compatibility (bfr_compat): see bfr_compat().
+    bool bfr_compat_ = false, bfr_streaming_ = false, bfr_out_ = false, bfr_sys_last_ = false;
+    int bfr_press_side_ = -1;
+    std::chrono::steady_clock::time_point bfr_dash_seen_{}, bfr_wake_until_{}, bfr_changed_{};
+    bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500;
     std::chrono::steady_clock::time_point last_fresh_{}, last_yield_[2]{};

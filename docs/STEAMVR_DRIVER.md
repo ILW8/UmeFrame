@@ -56,12 +56,18 @@ it has to use those.
   Frame (no dashboard merging or desktop view). Both profiles now give `vrlink.client` its own binding
   (`legacy_bindings_fht_hand.json`), so nothing is remapped for it: it sees `fht_hand`, the PC refuses just that, and
   the headset stays a Frame. Our hands reach the PC over our own link either way.
-- **Steam Link logs a line for every input update of our hands** (`Unsupported Prop_ControllerType_String
-  "fht_hand"` in the Frame's `vrlink.txt`). Re-sending all ~19 inputs per camera frame made ~1150 lines a second, so
-  `vrlink.txt` rolled over within a minute; Babble Frame Runtime finds the PC from that file's `UDPServerAddresses`
-  line and lost it (2026-12-02). The driver now sends an input only when it changes (analog ones by 2% or more, or
+- **Steam Link logs a line for our hands every frame** (`Unsupported Prop_ControllerType_String
+  "fht_hand"` in the Frame's `vrlink.txt`), ~1150 lines a second while a PC game streams, so `vrlink.txt` rolled
+  over within a minute; Babble Frame Runtime finds the PC from that file's `UDPServerAddresses`
+  line and lost it (2026-12-02). The driver now sends an input only when it changes (Valve: "update a component every
+  time its value changes"; re-sending is allowed; analog ones by 2% or more, or
   reaching 0 or 1); the finger data still goes every frame. It also no longer sends its own role-changed event,
   which SteamVR refused anyway ("VendorSpecificEvent 108 outside of reserved range").
+  That didn't stop it: Steam Link reads whatever holds each hand role on the Frame every frame while a PC game wants
+  input (quiet in the streamed dashboard and while controllers hold the roles), so the fix is `bfr_compat` (hands
+  step out of their roles while streaming with the dashboard closed; off by default because of the role-change
+  cost). Babble could also read `vrlink.previous.txt`, and the per-frame log line has no rate limit, unlike Steam
+  Link's other repeated lines; both are being reported upstream.
 - **Plain** (`input_profile = plain`): `fht_hand_profile.json`, our dashboard bindings and The Lab's only.
 - **SteamVR Home** uses its own generic binding (`tools/steamvr_environments/game/steamtours/cfg/bindings_generic.json`)
   for unknown controllers. It binds the skeleton (`/actions/global/in/handskeletonleft|right`), but Home draws its
