@@ -452,6 +452,20 @@ def register_driver(vp, folder, add):
     return True
 
 
+def linux_firewall_hint():
+    """Linux: the command that lets the hands in, if ufw or firewalld is running (they block UDP 27870 by default).
+    Only suggested: changing the firewall needs sudo and is the user's call."""
+    if WIN or not shutil.which('systemctl'):
+        return None
+    def active(unit):
+        return subprocess.run(['systemctl', 'is-active', '--quiet', unit], stderr=subprocess.DEVNULL).returncode == 0
+    if active('ufw'):
+        return 'sudo ufw allow 27870/udp'
+    if active('firewalld'):
+        return 'sudo firewall-cmd --permanent --add-port=27870/udp && sudo firewall-cmd --reload'
+    return None
+
+
 def install_pc(ask, report):
     """Copies and registers this PC's driver; True when done."""
     if not os.path.isfile(os.path.join(PC_SRC, 'driver.vrdrivermanifest')):
@@ -501,6 +515,9 @@ def install_pc(ask, report):
         say(f'Settings: {PC_CONF} (new, from the example)')
 
     report.append(f'This PC: SteamVR driver {version()} in {PC_DRIVER}, settings in {PC_CONF}')
+    fw = linux_firewall_hint()
+    if fw:
+        report.append(f'This PC: a firewall is on, which blocks the hands (UDP 27870) unless allowed: {fw}')
     if steamvr_running():
         report.append('This PC: SteamVR is running here: restart it to load the new driver')
     return True

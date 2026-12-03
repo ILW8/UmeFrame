@@ -42,8 +42,10 @@ Install
 
   On this PC it installs the SteamVR driver PC games get the hands through (Windows:
   %LOCALAPPDATA%\FrameHandTracking\driver\fht, Linux: ~/.local/share/frame-hand-tracking/driver/fht), registers it
-  with SteamVR and creates its settings file. If SteamVR is open here, restart it afterwards. If Windows asks whether
-  SteamVR may use the network, allow it (the hands arrive on UDP 27870).
+  with SteamVR and creates its settings file. If SteamVR is open here, restart it afterwards. The hands arrive on
+  UDP 27870: if Windows asks whether SteamVR may use the network, allow it. On Linux with a firewall, open the port
+  (ufw: sudo ufw allow 27870/udp; firewalld: sudo firewall-cmd --permanent --add-port=27870/udp, then
+  sudo firewall-cmd --reload); the installer reminds you if it sees ufw or firewalld running.
   On the Frame it installs the tracker (a service that starts with the headset), the camera tap, the Frame's own
   SteamVR driver and hand model, the settings page (a window in the SteamVR dashboard), their settings, and
   restarts SteamVR on the Frame.

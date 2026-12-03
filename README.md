@@ -83,8 +83,11 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
 2. Run the installer: **Windows**: double-click `install.bat`. **Linux**: run `./install.sh` in a terminal.
 3. Answer its questions (what to install, the Frame's address, which models, the camera tap). Then it builds the
    models, installs everything on the Frame and on this PC, and restarts SteamVR on the Frame.
-4. If SteamVR is open on your PC, restart it. If Windows asks whether SteamVR may use the network, allow it (the
-   hands arrive on UDP port 27870).
+4. If SteamVR is open on your PC, restart it. The hands arrive on UDP port 27870, so your firewall has to let them
+   in. **Windows**: if it asks whether SteamVR may use the network, allow it. **Linux**: if you use a firewall,
+   open the port: `sudo ufw allow 27870/udp`, or with firewalld
+   `sudo firewall-cmd --permanent --add-port=27870/udp && sudo firewall-cmd --reload`. The installer reminds you
+   if it sees one.
 
 The download's `README.txt` has every option, including installing without questions, PC only or Frame only.
 To update, run the newer installer the same way: it reuses the models it built before. To remove everything:
