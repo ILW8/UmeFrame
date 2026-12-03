@@ -97,6 +97,9 @@ no_data_release_ms = 3000
 # controller, so controllers turned on at any time work on the PC; hands still work in games and the PC's dashboard,
 # but the Frame's own windows need a controller while streaming.
 streaming_hands = frame
+# With frame, the hands still stay out for the first stream_start_ms of a stream (until the PC has that controller),
+# so controllers that are on when you start streaming reach the PC even if your hands are tracked then.
+stream_start_ms = 5000
 
 # BFR compatibility (the Frame only; 0 = off, default). Babble Frame Runtime finds the PC from Steam Link's log, and
 # while a PC game streams Steam Link logs a line for our hands every frame, so the log rolls over and Babble loses

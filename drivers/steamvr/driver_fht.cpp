@@ -1442,14 +1442,23 @@ public:
         // stream started won't reach the PC. streaming_hands = controllers: our hand stays out of a role until the
         // PC has that side's controller. Hands still work in games and the PC's dashboard (the PC's own hands); only
         // the Frame's own windows (UmeFrame) need a controller meanwhile.
+        // streaming_hands = frame also keeps the hands out for the first stream_start_ms of a stream (unless the PC
+        // already has that controller): controllers that are on then reach the PC even if the hands were tracked,
+        // and the hands come back as soon as the PC has them. Without it, a tracked hand at stream start meant that
+        // side's controller never reached the PC, though it had been on all along (Minty, 2026-12-03).
         bool streaming = on_frame_ && fresh && (pkt.flags & wire::kPcStreaming) != 0;
+        if (on_frame_ && fresh) {
+            if (streaming && !stream_on_) stream_since_ = now;
+            stream_on_ = streaming;
+        }
+        bool start_grace = stream_on_ && now - stream_since_ < std::chrono::milliseconds(stream_start_ms_);
         bool kept_out[2] = {false, false};
         for (int s = 0; s < 2; ++s) {
             bool pc_has = streaming && (pkt.hands[s].flags & wire::kPcHasController) != 0;
-            bool keep_out = streaming && !pc_has && streaming_controllers_first_;
+            bool keep_out = streaming && !pc_has && (streaming_controllers_first_ || start_grace);
             if (keep_out && !yield[s]) kept_out[s] = true;
             if (keep_out) yield[s] = true;
-            int state = !streaming ? 0 : pc_has ? 1 : keep_out ? 2 : 3;
+            int state = !streaming ? 0 : pc_has ? 1 : keep_out ? (streaming_controllers_first_ ? 2 : 4) : 3;
             if (state != stream_state_[s]) {
                 const char* side = s ? "right" : "left";
                 if (state == 1)
@@ -1457,6 +1466,9 @@ public:
                 else if (state == 2)
                     log("streaming: the %s hand stays out of its role on the Frame until the PC has the %s controller "
                         "(streaming_hands = controllers)", side, side);
+                else if (state == 4)
+                    log("streaming started: the %s hand stays out of its role on the Frame for up to %d ms, so a %s "
+                        "controller that's on reaches the PC", side, stream_start_ms_, side);
                 else if (state == 3)
                     log("streaming: the %s hand takes its role on the Frame (streaming_hands = frame); a %s controller "
                         "turned on later won't reach the PC this session", side, side);
@@ -1645,6 +1657,7 @@ private:
         streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
         bfr_compat_ = cfg_.get_bool("bfr_compat", false);
+        stream_start_ms_ = std::max(0, cfg_.get_int("stream_start_ms", 5000));
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
         use_room_space_ = cfg_.get_bool("use_room_space_hands", true);
         pc_detect_controllers_ = cfg_.get_bool("pc_detect_controllers", false);
@@ -1966,7 +1979,9 @@ private:
     std::chrono::steady_clock::time_point bfr_dash_seen_{}, bfr_wake_until_{}, bfr_changed_{};
     bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
-    int no_data_release_ms_ = 3000, handover_settle_ms_ = 500;
+    int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;
+    bool stream_on_ = false;
+    std::chrono::steady_clock::time_point stream_since_{};
     std::chrono::steady_clock::time_point last_fresh_{}, last_yield_[2]{};
     bool ctl_have_[2] = {false, false};
     Vec3 ctl_room_[2]{};
