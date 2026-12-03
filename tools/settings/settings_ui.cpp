@@ -261,11 +261,11 @@ struct Page::Impl {
                                       flag(File::Tracker, "passthrough_pinch", true)));
                 // streaming_hands (driver.txt): Steam Link builds each PC controller once, from what holds that hand
                 // on the Frame, so the Frame's hands and late controllers can't both work while streaming.
-                std::string sh = lower(value(File::Driver, "streaming_hands", "controllers"));
+                std::string sh = lower(value(File::Driver, "streaming_hands", "frame"));
                 Row st = choice("streaming_hands", "While streaming to a PC",
-                                sh == "frame" ? "Hands work in the Frame's own windows; controllers must be on before you stream"
-                                              : "Controllers can join any time; the Frame's own windows need a controller",
-                                sh == "frame" ? "frame" : "controllers", {{"controllers", "Controllers"}, {"frame", "Hands"}});
+                                sh == "controllers" ? "Controllers can join any time; the Frame's own windows need a controller"
+                                                    : "Hands work in the Frame's own windows; controllers must be on before you stream",
+                                sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
                 std::string ab = value(File::Tracker, "aim_hand_blend", "0.2");

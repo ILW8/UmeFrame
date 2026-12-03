@@ -1411,11 +1411,11 @@ public:
         }
         // Frame, streaming to a PC: Steam Link builds each PC controller once, from whatever holds that hand's role
         // on the Frame when it looks, and refuses our hands; the side is then dead on the PC for the session (a
-        // tester's controllers, 2026-11-30 and 12-01). So with streaming_hands = controllers (default) our hand
-        // stays out of a role until the PC has that side's controller. Hands still work in games and the PC's
-        // dashboard (the PC's own hands); only the Frame's own windows (UmeFrame) need a controller meanwhile.
-        // streaming_hands = frame: the Frame's hands take roles as usual (the Frame's windows by hand), and a
-        // controller turned on after the stream started won't reach the PC.
+        // tester's controllers, 2026-11-30 and 12-01). streaming_hands = frame (default since 2026-12-02): the
+        // Frame's hands take roles as usual (the Frame's windows by hand), and a controller turned on after the
+        // stream started won't reach the PC. streaming_hands = controllers: our hand stays out of a role until the
+        // PC has that side's controller. Hands still work in games and the PC's dashboard (the PC's own hands); only
+        // the Frame's own windows (UmeFrame) need a controller meanwhile.
         bool streaming = on_frame_ && fresh && (pkt.flags & wire::kPcStreaming) != 0;
         bool kept_out[2] = {false, false};
         for (int s = 0; s < 2; ++s) {
@@ -1562,7 +1562,7 @@ private:
         port_ = static_cast<uint16_t>(cfg_.get_int("port", wire::kDefaultPort));
         stale_ms_ = cfg_.get_int("stale_ms", 200);
         no_data_release_ms_ = std::max(500, cfg_.get_int("no_data_release_ms", 3000));
-        streaming_controllers_first_ = cfg_.get_string("streaming_hands", "controllers") != "frame";
+        streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
         use_room_space_ = cfg_.get_bool("use_room_space_hands", true);

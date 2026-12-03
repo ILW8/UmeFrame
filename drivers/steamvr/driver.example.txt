@@ -91,11 +91,12 @@ handover_settle_ms = 500
 # get both sides, so games pick them up instead of hands that aren't there.
 no_data_release_ms = 3000
 # Frame, streaming to a PC. Steam Link builds each PC controller once, from whatever holds that hand on the Frame
-# when it looks, and can't use our hands. controllers (default): our hands stay out of a hand on the Frame until the
-# PC has that controller, so controllers turned on at any time work on the PC; hands still work in games and the
-# PC's dashboard, but the Frame's own windows (UmeFrame) need a controller while streaming. frame: the Frame's hands
-# work in its own windows too, but a controller turned on after streaming starts won't reach the PC.
-streaming_hands = controllers
+# when it looks, and can't use our hands. frame (default, "Hands" on the settings page): the Frame's hands work
+# everywhere, its own windows (UmeFrame) included, but a controller turned on after streaming starts won't reach the
+# PC: turn controllers on first. controllers: our hands stay out of a hand on the Frame until the PC has that
+# controller, so controllers turned on at any time work on the PC; hands still work in games and the PC's dashboard,
+# but the Frame's own windows need a controller while streaming.
+streaming_hands = frame
 # PC only: also check controllers connected to the PC itself. Off by default: over Steam Link the PC's controllers
 # are Steam Link's copies, which freeze when you put the controller down and look "held" forever.
 pc_detect_controllers = false
