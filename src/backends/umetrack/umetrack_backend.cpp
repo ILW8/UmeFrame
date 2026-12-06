@@ -32,6 +32,7 @@
 #include "backends/ort_session.h"
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
+#include "common/cpu_place.h"
 #include "common/png_writer.h"
 #include "gestures/one_euro.h"
 
@@ -910,8 +911,10 @@ private:
             job->in.frames.push_back(c);
         }
         bg_ = std::async(std::launch::async, [this, j = std::move(job)]() mutable {
+            // This thread and the per-camera threads it starts (they inherit it) yield to tracking, and leave the
+            // fast cores to it (common/cpu_place.h).
+            unpin_thread();
 #ifdef __linux__
-            // This thread and the per-camera threads it starts (they inherit it) yield to tracking.
             if (bg_nice_ > 0) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), bg_nice_);
 #endif
             if (j->search) {
@@ -1229,6 +1232,7 @@ private:
         collect_size();
         if (size_job_.valid() || !auto_scale_) return;
         size_job_ = std::async(std::launch::async, [this, in = std::array<Tensor, 5>{images, xf_view, xf_canon, mem_in, xf_mem}]() mutable {
+            unpin_thread();
 #ifdef __linux__
             if (bg_nice_ > 0) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), bg_nice_);
 #endif

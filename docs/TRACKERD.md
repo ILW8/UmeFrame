@@ -46,6 +46,9 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
   Rows are de-padded (the full VFEs pad rows to 1152 bytes).
 - **Newest only.** If tracking is still busy when a new set arrives, the older waiting set is dropped (counted as
   "skipped" in the log), so latency never builds up.
+- **Cores.** Tracking and the model's threads stay on the fastest cores the tracker is given (`tracker_cpus`, default
+  `auto`: cpu2-4 on the Frame, whose cpu0-1 are slow little cores where the model takes ~5x as long). Hand search
+  uses every core. The log's `cpu:` line shows where tracking frames ran.
 - **Output.** `wire::Packet` over UDP to `127.0.0.1:<pc_driver_port>` (the Frame's own driver) and to the PC.
   Same packets as `fht_fakehand`. The PC is found by itself (`pc_host = auto`, the default): the PC's driver
   broadcasts a small hello (`wire::Hello`, "FHTP") to the head-pose port every 2 s, on every network the PC is on,
