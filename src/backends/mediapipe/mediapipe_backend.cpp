@@ -77,7 +77,7 @@ public:
         keep_presence_ = static_cast<float>(cfg.get_double("mediapipe_keep_presence", 0.4));
         detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
         idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
-        idle_search_ms_ = cfg.get_double("idle_search_ms", 200);
+        idle_search_ms_ = cfg.get_double("idle_search_ms", 100);
         std::string only = cfg.get_string("mediapipe_cameras", "all");
         debug_dir_ = cfg.get_path("mediapipe_debug_dir", "");
         debug_every_s_ = cfg.get_double("mediapipe_debug_every_s", 3.0);
@@ -535,7 +535,7 @@ private:
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     bool meta_only_ = false, meta_direct_ = false;
     int detect_every_ = 3;
-    double idle_after_s_ = 5, idle_search_ms_ = 200;
+    double idle_after_s_ = 5, idle_search_ms_ = 100;
     Clock::time_point last_hand_ = Clock::now(), last_idle_search_{};
     bool idle_logged_ = false;
     int detect_per_frame_ = 1;

@@ -155,7 +155,8 @@ public:
         after_find_s_ = cfg.get_double("umetrack_search_after_find_s", 3);
         after_find_ms_ = cfg.get_double("umetrack_search_after_find_ms", 250);
         // Idle (power): no hand seen for idle_search_after_s -> search only every idle_search_ms (0 = keep searching
-        // back to back). A hand coming back is then found within about idle_search_ms plus one search.
+        // back to back). A hand coming back is then found within about idle_search_ms plus one search (~20 ms with
+        // Meta's detector in ncnn: 100 ms costs less CPU than 200 ms did with the ~60 ms ONNX Runtime search).
         // Half-rate when steady (power, off by default): a hand that is sure, slow (< umetrack_half_rate_speed m/s)
         // and with still fingers (< umetrack_half_rate_finger_mm per frame) runs the network every other frame; in
         // between it's moved on by its velocity. Back to every frame as soon as it moves.
@@ -170,7 +171,7 @@ public:
         low_hand_m_ = static_cast<float>(cfg.get_double("umetrack_low_hand_m", 0.40));
         low_thumb_mm_ = static_cast<float>(cfg.get_double("microgesture_thumb_mm", 30));  // the same "thumb near" as taps
         idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
-        idle_search_ms_ = cfg.get_double("idle_search_ms", 200);
+        idle_search_ms_ = cfg.get_double("idle_search_ms", 100);
         // A find closer than this (degrees, seen from the head) to a hand already followed is that hand.
         dup_deg_ = static_cast<float>(cfg.get_double("umetrack_duplicate_deg", 10));
         // A guessed hand whose existence score is below this on its first frames is dropped at once (0 = wait the
@@ -902,13 +903,16 @@ private:
         double since = std::chrono::duration<double, std::milli>(now - last_search_).count();
         // A doubtful hand (UmeTrack's uncertainty jumped: fast move, occlusion) gets an immediate search, so it's
         // re-found from the image instead of waiting out the presence checks.
-        if (any) last_hand_ = now;
-        bool idle = !any && idle_search_ms_ > 0 &&
-                    std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
-        if (idle != idle_logged_) {
-            idle_logged_ = idle;
-            if (idle) std::fprintf(stderr, "fht-trackerd: umetrack: no hands for %.0f s: searching every %.0f ms (idle)\n",
-                                   idle_after_s_, idle_search_ms_);
+        // Only a hand the model is sure of counts as seen: a guess from Meta's detector that hasn't been confirmed
+        // (often a hand-like spot in the room) kept the search from ever going idle, searching back to back while
+        // the headset sat on a desk (2026-12-06: 9 searches/s, 6 guesses rejected per 2 s, no hand in view).
+        if ((tracks_[0].active && !tracks_[0].guess) || (tracks_[1].active && !tracks_[1].guess)) last_hand_ = now;
+        bool quiet = idle_search_ms_ > 0 && std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
+        bool idle = !any && quiet;  // a guess being checked is looked after at the normal pace
+        if (quiet != idle_logged_) {  // logged when real hands go and come, not for every guess in between
+            idle_logged_ = quiet;
+            if (quiet) std::fprintf(stderr, "fht-trackerd: umetrack: no hands for %.0f s: searching every %.0f ms (idle)\n",
+                                    idle_after_s_, idle_search_ms_);
         }
         double interval = search_interval_ms_;
         if (after_find_s_ > 0 && std::chrono::duration<double>(now - last_seed_).count() < after_find_s_)
@@ -1759,7 +1763,7 @@ private:
     };
     std::vector<Spot> rest_spots_;
     double search_interval_ms_ = 250;
-    double idle_after_s_ = 5, idle_search_ms_ = 200;
+    double idle_after_s_ = 5, idle_search_ms_ = 100;
     uint8_t paused_ = 0;  // sides holding a controller (BackendInput::paused)
     uint8_t ctl_valid_ = 0;  // ... and where those controllers are (tracking space), when known
     Vec3 ctl_[2]{};
