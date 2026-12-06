@@ -1,10 +1,18 @@
 #!/usr/bin/env bash
-# Exercises the camtap shim against a fake V4L2 camera (no Frame needed). Needs a writable /dev (e.g. a container
-# or root) for the fake /dev/video77 path. Usage: tests/camtap/run_test.sh <build-dir>
+# Exercises the camtap shim against a fake V4L2 camera (no Frame needed). The fake camera lives at /dev/video77: with
+# no writable /dev, the test reruns itself in a private mount namespace with its own /dev and /run/user (needs
+# unprivileged user namespaces). Usage: tests/camtap/run_test.sh <build-dir>
 set -euo pipefail
 B=$(cd "${1:-build}" && pwd)
 SRC=$(cd "$(dirname "$0")" && pwd)
-touch /dev/video77 2>/dev/null || { echo "skip: can't create /dev/video77"; exit 0; }
+if ! touch /dev/video77 2>/dev/null; then
+    if [ -z "${FHT_CAMTAP_NS:-}" ] && unshare -rm true 2>/dev/null; then
+        NS=$(mktemp -d); mkdir -p "$NS/dev" "$NS/run"; touch "$NS/dev/null"
+        exec unshare -rm env FHT_CAMTAP_NS=1 sh -c 'mount --bind /dev/null "$1/dev/null" && mount --rbind "$1/dev" /dev &&
+            mount --bind "$1/run" /run/user && exec bash "$2" "$3"' _ "$NS" "$SRC/run_test.sh" "$B"
+    fi
+    echo "skip: can't create /dev/video77"; exit 0
+fi
 g++ -std=c++17 -O2 -shared -fPIC -fvisibility=hidden "$SRC/fake_v4l2.cpp" -o "$B/libfake_v4l2.so" -ldl
 g++ -std=c++17 -O2 "$SRC/fake_xrservice.cpp" -o "$B/XRService"
 mkdir -p "/run/user/$(id -u)"
@@ -14,5 +22,9 @@ sleep 0.5
 LD_PRELOAD="$B/libfht_camtap.so $B/libfake_v4l2.so" "$B/XRService" 4
 wait
 cat "$OUT/dump.log"
-grep -q "video77  frames" "$OUT/dump.log" && ls "$OUT"/fht_camtap_*/video77_a.png "$OUT"/fht_camtap_*/video77_b.png >/dev/null && echo "camtap test: PASS"
 rm -f /dev/video77
+if grep -q "video77  frames" "$OUT/dump.log" && ls "$OUT"/fht_camtap_*/video77_a.png "$OUT"/fht_camtap_*/video77_b.png >/dev/null; then
+    echo "camtap test: PASS"
+else
+    echo "camtap test: FAIL"; exit 1
+fi

@@ -36,7 +36,6 @@ using ioctl_fn = int (*)(int, unsigned long, ...);
 ioctl_fn real_ioctl = nullptr;
 bool active = false;  // true only inside XRService
 
-constexpr int kMaxFd = 1024;
 constexpr int kMaxBufs = 32;
 
 struct BufInfo {
@@ -47,7 +46,6 @@ struct BufInfo {
 };
 
 struct FdInfo {
-    int8_t is_video = -1;  // -1 unknown, 0 no, 1 yes
     uint32_t node = 0;
     uint32_t memory = 0;   // V4L2_MEMORY_*
     uint32_t width = 0, height = 0, pixfmt = 0, num_planes = 1;
@@ -55,8 +53,18 @@ struct FdInfo {
     BufInfo bufs[kMaxBufs];
 };
 
+// Per fd: is it a video node, and for video nodes what we know about it. Any fd number: XRService keeps over a
+// thousand fds open, and switching passthrough modes reopens its cameras higher each time; a fixed table of 1024 lost
+// every camera that ended up above it (2026-12-06: no hands in color passthrough, 1219 fds, cameras at 1112-1134).
+struct Slot {
+    int8_t is_video = -1;  // -1 unknown, 0 no, 1 yes
+    FdInfo* info = nullptr;  // video nodes only
+};
+constexpr int kMaxFd = 1 << 20;  // past any open-file limit XRService runs with (524288)
+
 std::mutex g_mutex;
-FdInfo* g_fds = nullptr;      // allocated on first use
+Slot* g_slots = nullptr;  // grown on demand with realloc (no exceptions to throw inside XRService)
+int g_nslots = 0;
 int g_sock = -1;
 uint32_t g_generation = 1;     // bumps on every new connection, so buffers get re-sent
 time_t g_last_try = 0;
@@ -90,20 +98,43 @@ __attribute__((constructor)) void init() {
     }
 }
 
-FdInfo* info_for(int fd) {
+void forget_buffers(FdInfo& i);
+
+Slot* slot_for(int fd) {
     if (fd < 0 || fd >= kMaxFd) return nullptr;
-    if (!g_fds) g_fds = new (std::nothrow) FdInfo[kMaxFd];
-    if (!g_fds) return nullptr;
-    FdInfo& i = g_fds[fd];
-    if (i.is_video < 0) {
+    if (fd >= g_nslots) {
+        int n = g_nslots ? g_nslots : 1024;
+        while (n <= fd) n *= 2;
+        if (n > kMaxFd) n = kMaxFd;
+        auto* p = static_cast<Slot*>(realloc(g_slots, sizeof(Slot) * static_cast<size_t>(n)));
+        if (!p) return nullptr;
+        for (int k = g_nslots; k < n; ++k) new (&p[k]) Slot{};
+        g_slots = p;
+        g_nslots = n;
+    }
+    return &g_slots[fd];
+}
+
+FdInfo* info_for(int fd) {
+    Slot* s = slot_for(fd);
+    if (!s) return nullptr;
+    if (s->is_video < 0) {
         char link[64], target[128] = {};
         snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
         ssize_t n = readlink(link, target, sizeof(target) - 1);
         unsigned node = 0;
-        i.is_video = (n > 0 && sscanf(target, "/dev/video%u", &node) == 1) ? 1 : 0;
-        i.node = node;
+        bool video = n > 0 && sscanf(target, "/dev/video%u", &node) == 1;
+        if (video && !s->info) s->info = new (std::nothrow) FdInfo;
+        if (!video && s->info) {  // the fd number now belongs to something else
+            forget_buffers(*s->info);
+            delete s->info;
+            s->info = nullptr;
+        }
+        if (video && !s->info) return nullptr;  // out of memory: try again on the next call
+        s->is_video = video ? 1 : 0;
+        if (s->info) s->info->node = node;
     }
-    return i.is_video == 1 ? &i : nullptr;
+    return s->is_video == 1 ? s->info : nullptr;
 }
 
 void forget_buffers(FdInfo& i) {
@@ -226,7 +257,8 @@ void after_ioctl(int fd, unsigned long req, void* arg) {
     std::lock_guard<std::mutex> lock(g_mutex);
     // Format / buffer setup happens when an fd is (re)opened, so re-check what the fd points to then:
     // fd numbers get reused after close().
-    if ((req == VIDIOC_S_FMT || req == VIDIOC_REQBUFS) && g_fds && fd >= 0 && fd < kMaxFd) g_fds[fd].is_video = -1;
+    if (req == VIDIOC_S_FMT || req == VIDIOC_REQBUFS)
+        if (Slot* s = slot_for(fd)) s->is_video = -1;
     FdInfo* i = info_for(fd);
     if (!i || !arg) return;
 
