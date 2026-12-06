@@ -6,9 +6,15 @@
 //    untouched, and the arguments are only read.
 //  - Does nothing unless our daemon is listening on /run/user/<uid>/fht-camtap.sock (reconnect attempts are
 //    rate-limited to one per second). All sends are non-blocking; if the daemon is slow, notices are dropped.
-//  - The only extra calls it makes are VIDIOC_QUERYBUF / VIDIOC_EXPBUF (read-only queries that export a buffer
-//    as a dma-buf), once per buffer per connection.
+//  - The only extra calls it makes are read-only: VIDIOC_G_FMT, and VIDIOC_EXPBUF for buffers XRService allocated
+//    in the driver (MMAP), once per buffer per connection.
 //  - FHT_CAMTAP=0 in the environment disables it completely.
+//
+// Nothing is kept per fd: everything a frame needs comes with the VIDIOC_DQBUF that delivers it (the buffer's index,
+// lengths and offsets, and for buffers XRService queued as dma-bufs, their fds, which the kernel reports back), plus
+// the camera's format (VIDIOC_G_FMT). The only state is per camera node: which buffers the daemon already has on this
+// connection. XRService keeps over a thousand fds open and reopens its cameras higher on every passthrough switch,
+// so state indexed by fd number had to grow (2026-12-06: cameras at fds 1112-1134 went unseen behind a 1024 limit).
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -19,12 +25,12 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <mutex>
-#include <new>
 
 #include "camtap/camtap_protocol.h"
 
@@ -36,41 +42,23 @@ using ioctl_fn = int (*)(int, unsigned long, ...);
 ioctl_fn real_ioctl = nullptr;
 bool active = false;  // true only inside XRService
 
-constexpr int kMaxBufs = 32;
+constexpr unsigned kMaxNodes = 256;  // /dev/video0..255: the kernel's limit on V4L2 video nodes
+constexpr unsigned kMaxBufs = 32;
 
-struct BufInfo {
-    int dmabuf_fd[kMaxPlanes] = {-1, -1, -1, -1};  // DMABUF memory: dup of the fd XRService queued
-    uint32_t length[kMaxPlanes] = {};
-    uint32_t data_offset[kMaxPlanes] = {};
-    uint32_t sent_generation = 0;
+// What the daemon has of one buffer on this connection.
+struct Sent {
+    uint32_t generation = 0;  // g_generation when it was sent; 0 = never
+    ino_t dmabuf = 0;         // dma-buf queued by XRService (DMABUF memory): resent if XRService queues another
 };
-
-struct FdInfo {
-    uint32_t node = 0;
-    uint32_t memory = 0;   // V4L2_MEMORY_*
-    uint32_t width = 0, height = 0, pixfmt = 0, num_planes = 1;
-    uint32_t bytesperline[kMaxPlanes] = {};
-    BufInfo bufs[kMaxBufs];
-};
-
-// Per fd: is it a video node, and for video nodes what we know about it. Any fd number: XRService keeps over a
-// thousand fds open, and switching passthrough modes reopens its cameras higher each time; a fixed table of 1024 lost
-// every camera that ended up above it (2026-12-06: no hands in color passthrough, 1219 fds, cameras at 1112-1134).
-struct Slot {
-    int8_t is_video = -1;  // -1 unknown, 0 no, 1 yes
-    FdInfo* info = nullptr;  // video nodes only
-};
-constexpr int kMaxFd = 1 << 20;  // past any open-file limit XRService runs with (524288)
 
 std::mutex g_mutex;
-Slot* g_slots = nullptr;  // grown on demand with realloc (no exceptions to throw inside XRService)
-int g_nslots = 0;
+Sent g_sent[kMaxNodes][kMaxBufs];
 int g_sock = -1;
-uint32_t g_generation = 1;     // bumps on every new connection, so buffers get re-sent
+uint32_t g_generation = 1;  // bumps on every new connection, so buffers get re-sent
 time_t g_last_try = 0;
 
-bool is_mplane(uint32_t type) {
-    return type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+bool is_capture(uint32_t type) {
+    return type == V4L2_BUF_TYPE_VIDEO_CAPTURE || type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 }
 
 __attribute__((constructor)) void init() {
@@ -98,51 +86,17 @@ __attribute__((constructor)) void init() {
     }
 }
 
-void forget_buffers(FdInfo& i);
-
-Slot* slot_for(int fd) {
-    if (fd < 0 || fd >= kMaxFd) return nullptr;
-    if (fd >= g_nslots) {
-        int n = g_nslots ? g_nslots : 1024;
-        while (n <= fd) n *= 2;
-        if (n > kMaxFd) n = kMaxFd;
-        auto* p = static_cast<Slot*>(realloc(g_slots, sizeof(Slot) * static_cast<size_t>(n)));
-        if (!p) return nullptr;
-        for (int k = g_nslots; k < n; ++k) new (&p[k]) Slot{};
-        g_slots = p;
-        g_nslots = n;
-    }
-    return &g_slots[fd];
+// N of the /dev/videoN this fd is open on, or -1.
+int node_of(int fd) {
+    char link[64], target[128] = {};
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    unsigned node = 0;
+    if (readlink(link, target, sizeof(target) - 1) <= 0 || sscanf(target, "/dev/video%u", &node) != 1) return -1;
+    return node < kMaxNodes ? static_cast<int>(node) : -1;
 }
 
-FdInfo* info_for(int fd) {
-    Slot* s = slot_for(fd);
-    if (!s) return nullptr;
-    if (s->is_video < 0) {
-        char link[64], target[128] = {};
-        snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
-        ssize_t n = readlink(link, target, sizeof(target) - 1);
-        unsigned node = 0;
-        bool video = n > 0 && sscanf(target, "/dev/video%u", &node) == 1;
-        if (video && !s->info) s->info = new (std::nothrow) FdInfo;
-        if (!video && s->info) {  // the fd number now belongs to something else
-            forget_buffers(*s->info);
-            delete s->info;
-            s->info = nullptr;
-        }
-        if (video && !s->info) return nullptr;  // out of memory: try again on the next call
-        s->is_video = video ? 1 : 0;
-        if (s->info) s->info->node = node;
-    }
-    return s->is_video == 1 ? s->info : nullptr;
-}
-
-void forget_buffers(FdInfo& i) {
-    for (auto& b : i.bufs) {
-        for (int& d : b.dmabuf_fd)
-            if (d >= 0) { close(d); d = -1; }
-        b = BufInfo{};
-    }
+void forget_node(int node) {
+    for (Sent& s : g_sent[node]) s = Sent{};
 }
 
 bool ensure_connected() {
@@ -187,141 +141,93 @@ bool send_msg(const void* msg, size_t len, const int* fds, int nfds) {
     return false;
 }
 
-// Make sure the daemon has this buffer's dma-buf(s). Returns false if it couldn't be sent.
-bool send_buffer(int fd, FdInfo& i, uint32_t type, uint32_t index) {
-    BufInfo& b = i.bufs[index];
-    if (b.sent_generation == g_generation) return true;
+// Make sure the daemon has the buffer `b` (just dequeued from `fd`, camera `node`). False if it couldn't be sent.
+bool send_buffer(int fd, int node, const v4l2_buffer& b) {
+    const bool mp = b.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+    Sent& sent = g_sent[node][b.index];
+    // DMABUF: the kernel hands back the dma-buf fd XRService queued (still XRService's own fd, open right now).
+    ino_t dmabuf = 0;
+    if (b.memory == V4L2_MEMORY_DMABUF) {
+        struct stat st;
+        if (fstat(mp ? b.m.planes[0].m.fd : b.m.fd, &st) != 0) return false;
+        dmabuf = st.st_ino;
+    }
+    if (sent.generation == g_generation && sent.dmabuf == dmabuf) return true;
+
+    v4l2_format f{};
+    f.type = b.type;
+    if (real_ioctl(fd, VIDIOC_G_FMT, &f) != 0) return false;
     BufferMsg m{};
     m.magic = kMagic;
     m.type = kBuffer;
-    m.node = i.node;
-    m.index = index;
-    m.num_planes = i.num_planes;
-    m.width = i.width;
-    m.height = i.height;
-    m.pixelformat = i.pixfmt;
-    int fds[kMaxPlanes] = {-1, -1, -1, -1};
-    int owned[kMaxPlanes] = {-1, -1, -1, -1};
-    uint32_t np = is_mplane(type) ? i.num_planes : 1;
+    m.node = static_cast<uint32_t>(node);
+    m.index = b.index;
+    uint32_t np = 1;
+    if (mp) {
+        m.width = f.fmt.pix_mp.width;
+        m.height = f.fmt.pix_mp.height;
+        m.pixelformat = f.fmt.pix_mp.pixelformat;
+        for (uint32_t p = 0; p < kMaxPlanes && p < VIDEO_MAX_PLANES; ++p)
+            m.bytesperline[p] = f.fmt.pix_mp.plane_fmt[p].bytesperline;
+        np = b.length;  // planes in this buffer
+    } else {
+        m.width = f.fmt.pix.width;
+        m.height = f.fmt.pix.height;
+        m.pixelformat = f.fmt.pix.pixelformat;
+        m.bytesperline[0] = f.fmt.pix.bytesperline;
+    }
     if (np > kMaxPlanes) np = kMaxPlanes;
 
-    if (i.memory == V4L2_MEMORY_MMAP) {
-        v4l2_plane qp[VIDEO_MAX_PLANES] = {};
-        v4l2_buffer qb{};
-        qb.type = type;
-        qb.memory = V4L2_MEMORY_MMAP;
-        qb.index = index;
-        if (is_mplane(type)) { qb.m.planes = qp; qb.length = VIDEO_MAX_PLANES; }
-        if (real_ioctl(fd, VIDIOC_QUERYBUF, &qb) != 0) return false;
-        for (uint32_t p = 0; p < np; ++p) {
+    int fds[kMaxPlanes] = {-1, -1, -1, -1};
+    int exported[kMaxPlanes] = {-1, -1, -1, -1};
+    for (uint32_t p = 0; p < np; ++p) {
+        m.length[p] = mp ? b.m.planes[p].length : b.length;
+        m.data_offset[p] = mp ? b.m.planes[p].data_offset : 0;
+        if (b.memory == V4L2_MEMORY_DMABUF) {
+            fds[p] = mp ? b.m.planes[p].m.fd : b.m.fd;  // sendmsg gives the daemon its own copy
+        } else if (b.memory == V4L2_MEMORY_MMAP) {
             v4l2_exportbuffer ex{};
-            ex.type = type;
-            ex.index = index;
+            ex.type = b.type;
+            ex.index = b.index;
             ex.plane = p;
             ex.flags = O_RDONLY | O_CLOEXEC;
             if (real_ioctl(fd, VIDIOC_EXPBUF, &ex) != 0) break;
-            fds[p] = owned[p] = ex.fd;
-            m.length[p] = is_mplane(type) ? qp[p].length : qb.length;
-            m.data_offset[p] = is_mplane(type) ? qp[p].data_offset : 0;
-        }
-    } else if (i.memory == V4L2_MEMORY_DMABUF) {
-        for (uint32_t p = 0; p < np; ++p) {
-            fds[p] = b.dmabuf_fd[p];
-            m.length[p] = b.length[p];
-            m.data_offset[p] = b.data_offset[p];
+            fds[p] = exported[p] = ex.fd;
         }
     }
     int n = 0;
-    while (n < (int)np && fds[n] >= 0) ++n;
-    for (uint32_t p = 0; p < kMaxPlanes; ++p) m.bytesperline[p] = i.bytesperline[p];
-    m.num_planes = n;
+    while (n < static_cast<int>(np) && fds[n] >= 0) ++n;
+    m.num_planes = static_cast<uint32_t>(n);
     bool ok = n > 0 && send_msg(&m, sizeof(m), fds, n);
-    for (int d : owned)
+    for (int d : exported)
         if (d >= 0) close(d);  // the daemon has its own copy now
-    if (ok) b.sent_generation = g_generation;
+    if (ok) sent = Sent{g_generation, dmabuf};
     return ok;
 }
 
 void after_ioctl(int fd, unsigned long req, void* arg) {
-    switch (req) {
-        case VIDIOC_S_FMT:
-        case VIDIOC_G_FMT:
-        case VIDIOC_REQBUFS:
-        case VIDIOC_QBUF:
-        case VIDIOC_DQBUF:
-        case VIDIOC_STREAMOFF:
-            break;
-        default:
-            return;
-    }
+    if (!arg || (req != VIDIOC_DQBUF && req != VIDIOC_REQBUFS && req != VIDIOC_STREAMOFF)) return;
     std::lock_guard<std::mutex> lock(g_mutex);
-    // Format / buffer setup happens when an fd is (re)opened, so re-check what the fd points to then:
-    // fd numbers get reused after close().
-    if (req == VIDIOC_S_FMT || req == VIDIOC_REQBUFS)
-        if (Slot* s = slot_for(fd)) s->is_video = -1;
-    FdInfo* i = info_for(fd);
-    if (!i || !arg) return;
-
-    if (req == VIDIOC_S_FMT || req == VIDIOC_G_FMT) {
-        auto* f = static_cast<v4l2_format*>(arg);
-        if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
-            i->width = f->fmt.pix_mp.width;
-            i->height = f->fmt.pix_mp.height;
-            i->pixfmt = f->fmt.pix_mp.pixelformat;
-            i->num_planes = f->fmt.pix_mp.num_planes ? f->fmt.pix_mp.num_planes : 1;
-            for (uint32_t p = 0; p < kMaxPlanes && p < VIDEO_MAX_PLANES; ++p)
-                i->bytesperline[p] = f->fmt.pix_mp.plane_fmt[p].bytesperline;
-        } else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
-            i->width = f->fmt.pix.width;
-            i->height = f->fmt.pix.height;
-            i->pixfmt = f->fmt.pix.pixelformat;
-            i->num_planes = 1;
-            i->bytesperline[0] = f->fmt.pix.bytesperline;
-        }
+    int node = node_of(fd);
+    if (node < 0) return;
+    if (req != VIDIOC_DQBUF) {  // the camera's buffers are reallocated or released: send them afresh
+        forget_node(node);
         return;
     }
-    if (req == VIDIOC_REQBUFS) {
-        i->memory = static_cast<v4l2_requestbuffers*>(arg)->memory;
-        forget_buffers(*i);
-        return;
-    }
-    if (req == VIDIOC_STREAMOFF) {
-        forget_buffers(*i);
-        return;
-    }
-    auto* b = static_cast<v4l2_buffer*>(arg);
-    if (b->index >= kMaxBufs) return;
-    bool mp = is_mplane(b->type);
-    if (req == VIDIOC_QBUF) {
-        if (b->memory != V4L2_MEMORY_DMABUF) return;
-        BufInfo& bi = i->bufs[b->index];
-        uint32_t np = mp ? b->length : 1;
-        for (uint32_t p = 0; p < np && p < kMaxPlanes; ++p) {
-            int src = mp ? b->m.planes[p].m.fd : b->m.fd;
-            if (bi.dmabuf_fd[p] >= 0) {
-                // Same buffer re-queued: keep our dup if it still refers to the same dma-buf.
-                continue;
-            }
-            bi.dmabuf_fd[p] = fcntl(src, F_DUPFD_CLOEXEC, 0);
-            bi.length[p] = mp ? b->m.planes[p].length : b->length;
-            bi.data_offset[p] = mp ? b->m.planes[p].data_offset : 0;
-        }
-        return;
-    }
-    // VIDIOC_DQBUF: a frame is ready in buffer b->index.
-    if (!ensure_connected()) return;
-    if (!send_buffer(fd, *i, b->type, b->index)) return;
+    const auto& b = *static_cast<const v4l2_buffer*>(arg);
+    if (!is_capture(b.type) || b.index >= kMaxBufs) return;
+    if (!ensure_connected() || !send_buffer(fd, node, b)) return;
     FrameMsg fm{};
     fm.magic = kMagic;
     fm.type = kFrame;
-    fm.node = i->node;
-    fm.index = b->index;
-    fm.sequence = b->sequence;
-    fm.timestamp_ns = (int64_t)b->timestamp.tv_sec * 1000000000LL + (int64_t)b->timestamp.tv_usec * 1000LL;
-    if (mp) {
-        for (uint32_t p = 0; p < b->length && p < kMaxPlanes; ++p) fm.bytesused[p] = b->m.planes[p].bytesused;
+    fm.node = static_cast<uint32_t>(node);
+    fm.index = b.index;
+    fm.sequence = b.sequence;
+    fm.timestamp_ns = (int64_t)b.timestamp.tv_sec * 1000000000LL + (int64_t)b.timestamp.tv_usec * 1000LL;
+    if (b.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+        for (uint32_t p = 0; p < b.length && p < kMaxPlanes; ++p) fm.bytesused[p] = b.m.planes[p].bytesused;
     } else {
-        fm.bytesused[0] = b->bytesused;
+        fm.bytesused[0] = b.bytesused;
     }
     send_msg(&fm, sizeof(fm), nullptr, 0);
 }
