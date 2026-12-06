@@ -45,9 +45,12 @@ jobs:
             ln -sf libonnxruntime.so ort/lib/libonnxruntime.so.1
           fi
           ls -l ort/lib
+      - name: ncnn (image backbone; pinned source, checked against its sha256)
+        run: bash installer/build_ncnn.sh $PWD/ncnn
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR=$PWD/ort
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR=$PWD/ort -DFHT_NCNN_DIR=$PWD/ncnn | tee cmake.log
+          grep -q "model backends: ncnn" cmake.log  # the tracker must have ncnn (umetrack_backbone = ncnn_int8)
           cmake --build build -j$(nproc)
       - name: Tests
         run: ./build/fht_tests
@@ -55,7 +58,7 @@ jobs:
         run: |
           VERSION=${GITHUB_REF_NAME}
           [ "$GITHUB_REF_TYPE" = tag ] || VERSION=dev-${GITHUB_SHA::7}
-          release/make_frame_bundle.sh build ort "$VERSION" dist/fht-frame.tar.gz
+          release/make_frame_bundle.sh build ort ncnn "$VERSION" dist/fht-frame.tar.gz
           echo "$VERSION" > dist/VERSION
       - uses: actions/upload-artifact@v4
         with:

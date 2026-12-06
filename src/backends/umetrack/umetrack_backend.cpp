@@ -23,6 +23,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
+#include "backends/umetrack/hand_net.h"
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
@@ -234,11 +236,49 @@ public:
         skel_ = skel.scaled(scale).with_digits(digits_);
         std::string suffix = model == "float" || model == "meta" ? ".onnx" : model == "int8_fine" ? "_int8_fine.onnx" : "_int8.onnx";
         std::string prefix = dir + (meta ? "/fwdpe_" : "/umetrack_");
-        if (!net_[0].load(prefix + "1view" + suffix, threads, error) ||
-            !net_[1].load(prefix + "2view" + suffix, threads, error)) {
+        // umetrack_backbone: the image backbone in ncnn and the rest in ONNX Runtime (hand_net.h; files from
+        // tools/umetrack/split_backbone.py, the 8-bit one made by frame_install.sh; default ncnn_int8), or the whole
+        // network in ONNX Runtime ("onnx", also what runs when ncnn or those files aren't there).
+        backbone_mode_ = cfg.get_string("umetrack_backbone", "ncnn_int8");
+        if (backbone_mode_ != "onnx") {
+            std::string e;
+            Backbone::Precision p = backbone_mode_ == "ncnn_int8"   ? Backbone::Precision::Int8
+                                    : backbone_mode_ == "ncnn_fp32" ? Backbone::Precision::Fp32
+                                                                    : Backbone::Precision::Fp16;
+            auto bb = std::make_shared<Backbone>();
+            bool ok = false;
+            if (backbone_mode_ != "ncnn_fp16" && backbone_mode_ != "ncnn_int8" && backbone_mode_ != "ncnn_fp32")
+                e = "not onnx, ncnn_fp16 or ncnn_int8";
+            else
+                ok = bb->load(prefix + (p == Backbone::Precision::Int8 ? "backbone_int8" : "backbone"), p, threads, e) &&
+                     net_[0].load_split(bb, prefix + "1view_head.onnx", threads, e) &&
+                     net_[1].load_split(bb, prefix + "2view_head.onnx", threads, e);
+            if (ok) {
+                std::fprintf(stderr, "fht-trackerd: umetrack: image backbone in ncnn (%s), the rest in ONNX Runtime\n",
+                             backbone_mode_.c_str());
+            } else {
+                std::fprintf(stderr, "fht-trackerd: umetrack: umetrack_backbone = %s: %s; the whole network runs in ONNX Runtime\n",
+                             backbone_mode_.c_str(), e.c_str());
+                backbone_mode_ = "onnx";
+            }
+        }
+        if (backbone_mode_ == "onnx" &&
+            (!net_[0].load(prefix + "1view" + suffix, threads, error) || !net_[1].load(prefix + "2view" + suffix, threads, error))) {
             error += meta ? " (Meta's model files: build them with the release installer, \"Meta's models\", or docs/meta_runtime/tools; they go in " + dir + ")"
                           : " (UmeTrack files go in " + dir + ")";
             return false;
+        }
+        check_every_n_ = backbone_mode_ == "onnx" ? 0 : std::max(0, cfg.get_int("umetrack_backbone_check", 0));
+        if (check_every_n_) {
+            std::string e;
+            base_is_ref_ = suffix == ".onnx";
+            bool ok = ref_[0].load(prefix + "1view.onnx", 1, e) && ref_[1].load(prefix + "2view.onnx", 1, e) &&
+                      (base_is_ref_ || (base_[0].load(prefix + "1view" + suffix, 1, e) && base_[1].load(prefix + "2view" + suffix, 1, e)));
+            if (ok)
+                std::fprintf(stderr, "fht-trackerd: umetrack: checking every %d network runs against the float network\n", check_every_n_);
+            else
+                std::fprintf(stderr, "fht-trackerd: umetrack: backbone check off (%s)\n", e.c_str());
+            if (!ok) check_every_n_ = 0;
         }
         {
             std::vector<int64_t> ms = net_[0].input_shape("mem_in");
@@ -1161,6 +1201,7 @@ private:
             for (int s : sides) drop(s, "network error");
             return;
         }
+        maybe_check(vi, ins, ja, wp, sides.size());
         for (size_t b = 0; b < sides.size(); ++b) {
             Track& t = tracks_[sides[b]];
             for (int j = 0; j < 20; ++j) t.angles[j] = ja.data[b * 20 + j];
@@ -1511,6 +1552,60 @@ private:
             std::fprintf(stderr, "fht-trackerd: umetrack: saved %d calibration samples to %s\n", calib_saved_, calib_dir_.c_str());
     }
 
+    // A hand's 21 points from one network output (hand `b` of the batch), with skeleton `sk`.
+    static std::array<Vec3, kLandmarks> hand_points(const HandSkeleton& sk, const Tensor& ja, const Tensor& wp, size_t b) {
+        std::array<float, kJoints> a{};
+        for (int j = 0; j < 20; ++j) a[j] = ja.data[b * 20 + j];
+        Vec3 p[7];
+        for (int i = 0; i < 7; ++i) p[i] = {wp.data[b * 21 + i * 3], wp.data[b * 21 + i * 3 + 1], wp.data[b * 21 + i * 3 + 2]};
+        return sk.skin(a, procrustes(sk.wrist_rigid_points.data(), p, 7));
+    }
+
+    // umetrack_backbone_check: every Nth network run, the same inputs go through the whole float network (and the one
+    // ONNX Runtime would run, e.g. int8) in the background; the log says how far each puts the hand's points from the
+    // float network's, so the ncnn backbone's error can be compared with ONNX Runtime's on real hands.
+    void maybe_check(int vi, const std::vector<Tensor*>& ins, const Tensor& ja, const Tensor& wp, size_t hands) {
+        if (!check_every_n_) return;
+        std::lock_guard<std::mutex> lk(check_m_);
+        if (++check_tick_ % check_every_n_ != 0) return;
+        if (check_job_.valid()) {
+            if (check_job_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+            check_job_.get();
+        }
+        std::vector<Tensor> in;
+        for (const Tensor* t : ins) in.push_back(*t);
+        check_job_ = std::async(std::launch::async, [this, vi, hands, in = std::move(in), ja, wp, sk = skel_]() mutable {
+            unpin_thread();
+#ifdef __linux__
+            setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), std::max(bg_nice_, 10));
+#endif
+            std::vector<Tensor*> ip;
+            for (Tensor& t : in) ip.push_back(&t);
+            auto run = [&](OrtSession& s, Tensor& a, Tensor& w) {
+                std::vector<Tensor*> outs = {&a, &w};
+                std::string e;
+                return s.run(ip, outs, e) && a.data.size() >= hands * 20 && w.data.size() >= hands * 21;
+            };
+            Tensor ra{"joint_angles", {}, {}}, rw{"wrist_pts", {}, {}}, ba{"joint_angles", {}, {}}, bw{"wrist_pts", {}, {}};
+            if (!run(ref_[vi], ra, rw) || (!base_is_ref_ && !run(base_[vi], ba, bw))) return;
+            for (size_t b = 0; b < hands; ++b) {
+                auto ref = hand_points(sk, ra, rw, b), split = hand_points(sk, ja, wp, b);
+                auto base = base_is_ref_ ? ref : hand_points(sk, ba, bw, b);
+                double es = 0, eb = 0;
+                for (int k = 0; k < kLandmarks; ++k) {
+                    es = std::max(es, 1000.0 * distance(split[k], ref[k]));
+                    eb = std::max(eb, 1000.0 * distance(base[k], ref[k]));
+                }
+                std::lock_guard<std::mutex> lk2(check_m_);
+                ++check_.n;
+                check_.split += es;
+                check_.split_max = std::max(check_.split_max, es);
+                check_.base += eb;
+                check_.base_max = std::max(check_.base_max, eb);
+            }
+        });
+    }
+
     void report() {
         auto now = Clock::now();
         if (std::chrono::duration<double>(now - last_report_).count() < 2.0) return;
@@ -1593,6 +1688,15 @@ private:
                          frame_n_[1] ? frame_ms_[1] / frame_n_[1] : 0.0, frame_max_[1], frame_n_[1],
                          frame_n_[0] ? frame_ms_[0] / frame_n_[0] : 0.0, frame_max_[0], frame_n_[0]);
         for (int k = 0; k < 2; ++k) frame_ms_[k] = frame_max_[k] = 0, frame_n_[k] = 0;
+        {
+            std::lock_guard<std::mutex> lk(check_m_);
+            if (check_.n)
+                std::fprintf(stderr, "fht-trackerd: umetrack: backbone check (x%d hands), furthest point from the float network's: "
+                                     "%s %.1f mm avg (%.1f max), ONNX Runtime %s %.1f mm avg (%.1f max)\n",
+                             check_.n, backbone_mode_.c_str(), check_.split / check_.n, check_.split_max,
+                             base_is_ref_ ? "float" : "int8", check_.base / check_.n, check_.base_max);
+            check_ = {};
+        }
         stats_ = {};
         last_drop_.clear();
     }
@@ -1623,7 +1727,18 @@ private:
     std::vector<std::array<float, 7>> shape_;
     Clock::time_point last_shape_{};
     std::vector<float> size_;
-    OrtSession net_[2];
+    HandNet net_[2];
+    std::string backbone_mode_ = "onnx";  // umetrack_backbone
+    // umetrack_backbone_check (maybe_check): every Nth network run, 0 = off.
+    int check_every_n_ = 0, check_tick_ = 0;
+    OrtSession ref_[2], base_[2];  // the whole network: float; as ONNX Runtime would run it (base_is_ref_: the same)
+    bool base_is_ref_ = false;
+    std::mutex check_m_;
+    struct CheckStats {
+        int n = 0;
+        double split = 0, split_max = 0, base = 0, base_max = 0;
+    } check_;
+    std::future<void> check_job_;  // after the sessions it uses, so it finishes before they go
     mediapipe::HandModels checker_;
     std::unique_ptr<Backend> finder_;
     bool guess_seeds_ = false;

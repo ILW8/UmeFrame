@@ -238,11 +238,21 @@ if(UNIX AND NOT APPLE)
       src/backends/mediapipe/mp_hands.cpp
       src/backends/mediapipe/meta_det.cpp
       src/backends/mediapipe/mediapipe_backend.cpp
+      src/backends/umetrack/hand_net.cpp
       src/backends/umetrack/microgestures.cpp
       src/backends/umetrack/umetrack_backend.cpp)
     target_include_directories(fht_models PUBLIC "${ORT_INCLUDE}")
     target_link_libraries(fht_models PUBLIC fht_core fht_daemon_core "${ORT_LIB}")
     target_compile_options(fht_models PRIVATE -Wall -Wextra)
+    # Optional: ncnn (CPU-only, static) for the hand network's image backbone (umetrack_backbone).
+    set(FHT_NCNN_DIR "$ENV{HOME}/.local/share/frame-hand-tracking/ncnn" CACHE PATH "ncnn install folder (optional)")
+    find_package(ncnn CONFIG QUIET PATHS "${FHT_NCNN_DIR}" NO_DEFAULT_PATH)
+    if(ncnn_FOUND)
+      message(STATUS "model backends: ncnn ${ncnn_DIR} (umetrack_backbone)")
+      target_include_directories(fht_models PRIVATE "${FHT_NCNN_DIR}/include")
+      target_link_libraries(fht_models PRIVATE ncnn)
+      target_compile_definitions(fht_models PRIVATE FHT_WITH_NCNN)
+    endif()
     get_filename_component(ORT_LIB_DIR "${ORT_LIB}" DIRECTORY)
     target_link_libraries(fht-trackerd PRIVATE fht_models)
     target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_ORT)

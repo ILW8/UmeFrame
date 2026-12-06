@@ -772,8 +772,9 @@ int main(int argc, char** argv) {
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_emm", "umetrack_threads", "umetrack_hand_scale",
-                                 "umetrack_thumb_scale", "umetrack_emm_third_rate", "tracker_cpus"};
-    constexpr int kRestartKeys = 8;
+                                 "umetrack_thumb_scale", "umetrack_emm_third_rate", "tracker_cpus", "umetrack_backbone",
+                                 "umetrack_backbone_check"};
+    constexpr int kRestartKeys = 10;
     std::string restart_vals[kRestartKeys];
     for (int i = 0; i < kRestartKeys; ++i) restart_vals[i] = cfg.get_string(restart_keys[i], "");
     bool was_connected = false;
