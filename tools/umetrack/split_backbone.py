@@ -1,14 +1,18 @@
-# Splits the hand tracking models into their image backbone (the convolutions that read each 96x96 crop: ~96% of
-# the work) and the rest ("head"), so the backbone can run in ncnn, which is ~1.9x (int8) faster than ONNX Runtime
-# on the Frame's cores (umetrack_backbone in handtracking.conf). The installers run it on the PC after building the
-# models; frame_install.sh then makes the 8-bit backbone on the Frame with ncnn2int8.
+# Splits the hand models into their image backbone (the convolutions that read each camera crop: most of the work)
+# and the rest ("head"), so the backbone can run in ncnn, ~2x faster in 8 bits than ONNX Runtime on the Frame's cores
+# (umetrack_backbone in handtracking.conf). The installers run it on the PC after building the models;
+# frame_install.sh then makes the 8-bit backbones on the Frame with ncnn2int8.
 #
-# Usage: split_backbone.py <models_dir> [<name> ...]     (names default to fwdpe, Meta's models; or umetrack)
-# Reads <name>_{2view,1view}.onnx (+ <name>_2view_int8.onnx for the int8 scales) and writes, next to them:
-#   <name>_backbone.ncnn.param / .bin   the backbone for ncnn (float weights; one input crop, 1x96x96 -> CxHxW)
-#   <name>_backbone.table               int8 scales for ncnn2int8, taken from the int8 model's calibration
-#   <name>_{2view,1view}_head.onnx      the rest, with the backbone's output as an extra input "backbone_features"
-# Both models share one backbone (checked: the weights must be identical).
+# Usage: split_backbone.py <models_dir>
+# Splits whichever of these it finds there, writing next to them:
+#   - the tracking networks <name>_{2view,1view}.onnx (name fwdpe: Meta's, umetrack: UmeTrack's), which share one
+#     backbone (checked: identical weights): <name>_backbone.*, <name>_{2view,1view}_head.onnx (float heads), with
+#     the 8-bit scales from <name>_2view_int8.onnx;
+#   - Meta's hand detector det_v81_int8.onnx: det_v81_backbone.*, det_v81_head.onnx (its 8-bit head), backbone
+#     weights and scales from the int8 model itself (the float one isn't kept on the PC);
+# where <x>_backbone.ncnn.param / .bin is the backbone for ncnn (float weights; one camera crop in, CxHxW out),
+# <x>_backbone.table the int8 scales for ncnn2int8, and a head the rest of the network with the backbone's output as
+# an extra input "backbone_features".
 import os
 import struct
 import sys
@@ -19,10 +23,8 @@ import onnx.shape_inference
 from onnx import numpy_helper
 from onnx.utils import Extractor
 
-# Node-name prefixes of the backbone: Meta's DPE as rebuilt by docs/meta_runtime/tools; UmeTrack's export.
-BACKBONES = ("/d/qe/", "/_image_backbone/")
 FEATURES = "backbone_features"
-BACKBONE = BACKBONES[0]  # the one this model uses (backbone_nodes)
+TRUNK_OPS = {"Conv", "Relu", "Add", "MaxPool"}
 
 
 def consts(m):
@@ -34,22 +36,57 @@ def consts(m):
 
 
 def backbone_nodes(m):
-    global BACKBONE
-    BACKBONE = next((p for p in BACKBONES if any(n.name.startswith(p) for n in m.graph.node)), "")
-    nodes = [n for n in m.graph.node if BACKBONE and n.name.startswith(BACKBONE) and n.op_type != "Constant"]
-    if not nodes:
-        sys.exit(f"no backbone nodes ({' or '.join(BACKBONES)}) in the model")
-    produced = {o for n in nodes for o in n.output}
+    """The backbone: from the Reshape that makes "images" one camera crop per row, every Conv / Relu / Add / MaxPool fed
+    only by it, up to the first other operation."""
+    start = next((n.output[0] for n in m.graph.node if n.op_type == "Reshape" and n.input[0] == "images"), None)
+    if start is None:
+        sys.exit('no Reshape of "images" in the model')
     c = consts(m)
-    ins = {i for n in nodes for i in n.input if i and i not in produced and i not in c}
+    have, nodes = {start}, []
+    for n in m.graph.node:  # ONNX nodes are in order: inputs before their users
+        ins = [i for i in n.input if i]
+        if n.op_type in TRUNK_OPS and any(i in have for i in ins) and all(i in have or i in c for i in ins):
+            nodes.append(n)
+            have.update(n.output)
     users = {}
     for n in m.graph.node:
         for i in n.input:
             users.setdefault(i, []).append(n)
-    outs = [o for o in produced if any(not u.name.startswith(BACKBONE) for u in users.get(o, []))]
-    if len(ins) != 1 or len(outs) != 1:
-        sys.exit(f"backbone must have one input and one output, found {sorted(ins)} -> {sorted(outs)}")
-    return nodes, ins.pop(), outs[0], users
+    inside = {id(n) for n in nodes}
+    outs = [o for n in nodes for o in n.output if any(id(u) not in inside for u in users.get(o, []))]
+    if not nodes or len(outs) != 1:
+        sys.exit(f"backbone must have one output, found {outs}")
+    return nodes, start, outs[0], users
+
+
+def dequantized(m):
+    """An int8 (QDQ) model as float: its 8-bit weights and biases turned back into floats and the activations'
+    quantize/dequantize pairs taken out. The weights are exactly what the int8 model computes with, so ncnn2int8 gets
+    the same 8-bit weights back."""
+    c = consts(m)
+    g = m.graph
+    by_out = {o: n for n in g.node for o in n.output}
+    rename, keep, floats = {}, [], []
+    for n in g.node:
+        if n.op_type == "DequantizeLinear" and n.input[0] in c:
+            x = c[n.input[0]].astype(np.float32)
+            s = c[n.input[1]].astype(np.float32)
+            zp = c[n.input[2]].astype(np.float32) if len(n.input) > 2 and n.input[2] else np.float32(0)
+            if s.ndim == 1 and s.size > 1:  # per channel
+                shape = [1] * x.ndim
+                shape[attr(n, "axis", 1) if x.ndim > 1 else 0] = -1
+                s, zp = s.reshape(shape), (zp.reshape(shape) if np.ndim(zp) else zp)
+            floats.append(numpy_helper.from_array(((x - zp) * s).astype(np.float32), n.output[0]))
+        elif n.op_type == "DequantizeLinear" and n.input[0] in by_out and by_out[n.input[0]].op_type == "QuantizeLinear":
+            rename[n.output[0]] = by_out[n.input[0]].input[0]
+        elif n.op_type != "QuantizeLinear":
+            keep.append(n)
+    for n in keep:
+        n.input[:] = [rename.get(i, i) for i in n.input]
+    del g.node[:]
+    g.node.extend(keep)
+    g.initializer.extend(floats)
+    return m
 
 
 def attr(n, name, default):
@@ -154,9 +191,10 @@ def write_table(convs, fc, int8_path, path):
     return len(weight_lines)
 
 
-def write_head(m, path, x_out, dims):
+def write_head(m, path, x_out):
     """The model without its backbone: the backbone's output becomes the input "backbone_features"."""
     g = m.graph
+    sizes = {v.name: [x.dim_param for x in v.type.tensor_type.shape.dim] for v in list(g.input) + list(g.output)}
     for i in g.input:  # concrete sizes for shape inference only; the saved head keeps the original inputs
         for d in i.type.tensor_type.shape.dim:
             if d.dim_param:
@@ -172,43 +210,65 @@ def write_head(m, path, x_out, dims):
     for i in head.graph.input:
         if i.name == x_out:
             i.name = FEATURES
-            dims = i.type.tensor_type.shape.dim
-            dims[0].ClearField("dim_value")
-            dims[0].dim_param = "crops"
-        else:
-            for d, orig in zip(i.type.tensor_type.shape.dim, dims[i.name]):
-                if orig:
-                    d.ClearField("dim_value")
-                    d.dim_param = orig
+            first = i.type.tensor_type.shape.dim[0]
+            first.ClearField("dim_value")
+            first.dim_param = "crops"
+    # Back to the original symbolic sizes ("hands"...), inputs and outputs: a fixed batch size left in an output makes
+    # ONNX Runtime log a warning on every run with another one.
+    for v in list(head.graph.input) + list(head.graph.output):
+        for d, orig in zip(v.type.tensor_type.shape.dim, sizes.get(v.name, [])):
+            if orig:
+                d.ClearField("dim_value")
+                d.dim_param = orig
     del head.graph.value_info[:]
     onnx.checker.check_model(head)
     onnx.save(head, path)
 
 
+def split_tracking(d, nm):
+    """<nm>_{2view,1view}.onnx: one shared backbone, a float head each, 8-bit scales from <nm>_2view_int8.onnx."""
+    ref = None
+    for part in ("2view", "1view"):
+        src = os.path.join(d, f"{nm}_{part}.onnx")
+        if not os.path.exists(src):
+            continue
+        m = onnx.load(src)
+        nodes, _, x_out, _ = backbone_nodes(m)
+        w = [consts(m)[n.input[1]] for n in nodes if n.op_type == "Conv"]
+        if ref is None:
+            ref = w
+            convs = write_ncnn(m, os.path.join(d, f"{nm}_backbone"))
+            q = os.path.join(d, f"{nm}_{part}_int8.onnx")
+            if os.path.exists(q):
+                n8 = write_table(convs, consts(m), q, os.path.join(d, f"{nm}_backbone"))
+                print(f"{nm}_backbone: 8-bit scales for {n8} of {len(convs)} convolutions (as {os.path.basename(q)})")
+        elif len(w) != len(ref) or any(not np.array_equal(a, b) for a, b in zip(w, ref)):
+            sys.exit(f"{src}: its backbone differs from the {nm}_2view one")
+        write_head(m, os.path.join(d, f"{nm}_{part}_head.onnx"), x_out)
+        print(f"{nm}_{part}: head written")
+    print(f"{nm}_backbone: {len(ref)} convolutions -> ncnn")
+
+
+def split_detector(d, nm):
+    """<nm>_int8.onnx alone: backbone weights and scales from it, and its own 8-bit head."""
+    q = os.path.join(d, f"{nm}_int8.onnx")
+    m = dequantized(onnx.load(q))
+    _, _, x_out, _ = backbone_nodes(m)
+    convs = write_ncnn(m, os.path.join(d, f"{nm}_backbone"))
+    n8 = write_table(convs, consts(m), q, os.path.join(d, f"{nm}_backbone"))
+    write_head(onnx.load(q), os.path.join(d, f"{nm}_head.onnx"), x_out)
+    print(f"{nm}: backbone {len(convs)} convolutions -> ncnn ({n8} with 8-bit scales), head written")
+
+
 if __name__ == "__main__":
     d = sys.argv[1] if len(sys.argv) > 1 else "."
-    names = sys.argv[2:] or ["fwdpe"]
-    for nm in names:
-        ref = None
-        for part in ("2view", "1view"):
-            src = os.path.join(d, f"{nm}_{part}.onnx")
-            if not os.path.exists(src):
-                continue
-            m = onnx.load(src)
-            dims = {i.name: [x.dim_param for x in i.type.tensor_type.shape.dim] for i in m.graph.input}
-            nodes, _, x_out, _ = backbone_nodes(m)
-            w = [consts(m)[n.input[1]] for n in nodes if n.op_type == "Conv"]
-            if ref is None:
-                ref = w
-                convs = write_ncnn(m, os.path.join(d, f"{nm}_backbone"))
-                q = os.path.join(d, f"{nm}_{part}_int8.onnx")
-                if os.path.exists(q):
-                    n8 = write_table(convs, consts(m), q, os.path.join(d, f"{nm}_backbone"))
-                    print(f"{nm}_backbone: 8-bit scales for {n8} of {len(convs)} convolutions (as {os.path.basename(q)})")
-            elif len(w) != len(ref) or any(not np.array_equal(a, b) for a, b in zip(w, ref)):
-                sys.exit(f"{src}: its backbone differs from the {nm}_2view one")
-            write_head(m, os.path.join(d, f"{nm}_{part}_head.onnx"), x_out, dims)
-            print(f"{nm}_{part}: head written")
-        if ref is None:
-            sys.exit(f"no {nm}_*.onnx models in {d}")
-        print(f"{nm}_backbone: {len(ref)} convolutions -> ncnn")
+    done = 0
+    for nm in ("fwdpe", "umetrack"):
+        if os.path.exists(os.path.join(d, f"{nm}_2view.onnx")):
+            split_tracking(d, nm)
+            done += 1
+    if os.path.exists(os.path.join(d, "det_v81_int8.onnx")):
+        split_detector(d, "det_v81")
+        done += 1
+    if not done:
+        sys.exit(f"no models to split in {d}")

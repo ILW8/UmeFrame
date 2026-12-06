@@ -235,16 +235,16 @@ if(UNIX AND NOT APPLE)
     message(STATUS "model backends: ONNX Runtime ${ORT_LIB}")
     add_library(fht_models STATIC
       src/backends/ort_session.cpp
+      src/backends/split_net.cpp
       src/backends/mediapipe/mp_hands.cpp
       src/backends/mediapipe/meta_det.cpp
       src/backends/mediapipe/mediapipe_backend.cpp
-      src/backends/umetrack/hand_net.cpp
       src/backends/umetrack/microgestures.cpp
       src/backends/umetrack/umetrack_backend.cpp)
     target_include_directories(fht_models PUBLIC "${ORT_INCLUDE}")
     target_link_libraries(fht_models PUBLIC fht_core fht_daemon_core "${ORT_LIB}")
     target_compile_options(fht_models PRIVATE -Wall -Wextra)
-    # Optional: ncnn (CPU-only, static) for the hand network's image backbone (umetrack_backbone).
+    # Optional: ncnn (CPU-only, static) for the image backbones of the hand networks (umetrack_backbone).
     set(FHT_NCNN_DIR "$ENV{HOME}/.local/share/frame-hand-tracking/ncnn" CACHE PATH "ncnn install folder (optional)")
     find_package(ncnn CONFIG QUIET PATHS "${FHT_NCNN_DIR}" NO_DEFAULT_PATH)
     if(ncnn_FOUND)

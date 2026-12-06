@@ -1,8 +1,9 @@
-#include "backends/umetrack/hand_net.h"
+#include "backends/split_net.h"
 
 #include <algorithm>
 #include <cstring>
 #include <future>
+#include <mutex>
 
 #ifdef FHT_WITH_NCNN
 #include <ncnn/net.h>
@@ -10,11 +11,22 @@
 
 namespace fht {
 
+bool Backbone::precision_of(const std::string& mode, Precision& p) {
+    if (mode == "ncnn_int8") p = Precision::Int8;
+    else if (mode == "ncnn_fp16") p = Precision::Fp16;
+    else if (mode == "ncnn_fp32") p = Precision::Fp32;
+    else return false;
+    return true;
+}
+
 #ifdef FHT_WITH_NCNN
 struct Backbone::Impl {
     ncnn::Net net;
     int threads = 1;
     int in = 0, out = 0;  // blob indices
+    std::mutex black_m;
+    ncnn::Mat black;      // features of an all-black crop of black_h x black_w, once worked out
+    int black_h = 0, black_w = 0;
 };
 
 Backbone::Backbone() : impl_(std::make_unique<Impl>()) {}
@@ -47,18 +59,38 @@ bool Backbone::load(const std::string& files, Precision precision, int threads, 
 }
 
 bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, std::string& error) {
+    const size_t px = static_cast<size_t>(h) * w;
     std::vector<ncnn::Mat> out(static_cast<size_t>(n));
-    auto one = [&](int k) {
+    auto infer = [&](const float* crop, ncnn::Mat& result) {
         // ncnn reads the crop in place (it only reads its input).
-        ncnn::Mat in(w, h, 1, const_cast<float*>(crops + static_cast<size_t>(k) * h * w));
+        ncnn::Mat in(w, h, 1, const_cast<float*>(crop));
         ncnn::Extractor ex = impl_->net.create_extractor();
-        return ex.input(impl_->in, in) == 0 && ex.extract(impl_->out, out[k]) == 0;
+        return ex.input(impl_->in, in) == 0 && ex.extract(impl_->out, result) == 0;
     };
-    // Crops in `threads` groups side by side, this thread taking the first group.
-    int groups = std::min(impl_->threads, n);
+    // All-black crops take the remembered result; the rest run in `threads` groups side by side, this thread taking
+    // the first group.
+    std::vector<int> todo;
+    bool black_needed = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->black_m);
+        bool have_black = !impl_->black.empty() && impl_->black_h == h && impl_->black_w == w;
+        for (int k = 0; k < n; ++k) {
+            const float* c = crops + k * px;
+            if (std::all_of(c, c + px, [](float v) { return v == 0.0f; })) {
+                if (have_black) {
+                    out[k] = impl_->black;
+                    continue;
+                }
+                black_needed = true;
+            }
+            todo.push_back(k);
+        }
+    }
+    const int m = static_cast<int>(todo.size());
+    const int groups = std::max(1, std::min(impl_->threads, m));
     auto group = [&](int g) {
         bool ok = true;
-        for (int k = g; k < n; k += groups) ok = one(k) && ok;
+        for (int j = g; j < m; j += groups) ok = infer(crops + todo[j] * px, out[todo[j]]) && ok;
         return ok;
     };
     std::vector<std::future<bool>> others;
@@ -68,6 +100,17 @@ bool Backbone::run(const float* crops, int n, int h, int w, Tensor& features, st
     if (!ok || out.empty() || out[0].dims != 3) {
         error = "backbone failed";
         return false;
+    }
+    if (black_needed) {
+        for (int k : todo) {
+            const float* c = crops + k * px;
+            if (!std::all_of(c, c + px, [](float v) { return v == 0.0f; })) continue;
+            std::lock_guard<std::mutex> lk(impl_->black_m);
+            impl_->black = out[k].clone();
+            impl_->black_h = h;
+            impl_->black_w = w;
+            break;
+        }
     }
     const int c = out[0].c, oh = out[0].h, ow = out[0].w;
     features.shape = {n, c, oh, ow};
@@ -94,14 +137,14 @@ bool Backbone::run(const float*, int, int, int, Tensor&, std::string& error) {
 }
 #endif
 
-bool HandNet::load_split(std::shared_ptr<Backbone> backbone, const std::string& head_path, int threads,
-                         std::string& error) {
+bool SplitNet::load_split(std::shared_ptr<Backbone> backbone, const std::string& head_path, int threads,
+                          std::string& error) {
     if (!session_.load(head_path, threads, error)) return false;
     backbone_ = std::move(backbone);
     return true;
 }
 
-bool HandNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error) {
+bool SplitNet::run(const std::vector<Tensor*>& inputs, std::vector<Tensor*>& outputs, std::string& error) {
     if (!backbone_) return session_.run(inputs, outputs, error);
     const Tensor* images = nullptr;
     for (const Tensor* t : inputs)

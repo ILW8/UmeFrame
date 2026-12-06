@@ -31,7 +31,7 @@
 #include "backends/mediapipe/hand_fusion.h"
 #include "backends/mediapipe/mp_hands.h"
 #include "backends/ort_session.h"
-#include "backends/umetrack/hand_net.h"
+#include "backends/split_net.h"
 #include "backends/umetrack/microgestures.h"
 #include "backends/umetrack/ume_geometry.h"
 #include "common/cpu_place.h"
@@ -236,18 +236,16 @@ public:
         skel_ = skel.scaled(scale).with_digits(digits_);
         std::string suffix = model == "float" || model == "meta" ? ".onnx" : model == "int8_fine" ? "_int8_fine.onnx" : "_int8.onnx";
         std::string prefix = dir + (meta ? "/fwdpe_" : "/umetrack_");
-        // umetrack_backbone: the image backbone in ncnn and the rest in ONNX Runtime (hand_net.h; files from
+        // umetrack_backbone: the image backbone in ncnn and the rest in ONNX Runtime (split_net.h; files from
         // tools/umetrack/split_backbone.py, the 8-bit one made by frame_install.sh; default ncnn_int8), or the whole
         // network in ONNX Runtime ("onnx", also what runs when ncnn or those files aren't there).
         backbone_mode_ = cfg.get_string("umetrack_backbone", "ncnn_int8");
         if (backbone_mode_ != "onnx") {
             std::string e;
-            Backbone::Precision p = backbone_mode_ == "ncnn_int8"   ? Backbone::Precision::Int8
-                                    : backbone_mode_ == "ncnn_fp32" ? Backbone::Precision::Fp32
-                                                                    : Backbone::Precision::Fp16;
+            Backbone::Precision p = Backbone::Precision::Int8;
             auto bb = std::make_shared<Backbone>();
             bool ok = false;
-            if (backbone_mode_ != "ncnn_fp16" && backbone_mode_ != "ncnn_int8" && backbone_mode_ != "ncnn_fp32")
+            if (!Backbone::precision_of(backbone_mode_, p))
                 e = "not onnx, ncnn_fp16 or ncnn_int8";
             else
                 ok = bb->load(prefix + (p == Backbone::Precision::Int8 ? "backbone_int8" : "backbone"), p, threads, e) &&
@@ -1727,7 +1725,7 @@ private:
     std::vector<std::array<float, 7>> shape_;
     Clock::time_point last_shape_{};
     std::vector<float> size_;
-    HandNet net_[2];
+    SplitNet net_[2];
     std::string backbone_mode_ = "onnx";  // umetrack_backbone
     // umetrack_backbone_check (maybe_check): every Nth network run, 0 = off.
     int check_every_n_ = 0, check_tick_ = 0;

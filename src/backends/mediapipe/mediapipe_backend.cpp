@@ -106,6 +106,9 @@ public:
             std::fprintf(stderr, "fht-trackerd: mediapipe: mediapipe_false_find_memory_s is no longer used (the "
                                  "false-find memory is off by default; mediapipe_false_find_s turns it on)\n");
         int meta_cams = 0;
+        // Its per-camera convolutions in ncnn like the tracking network's (umetrack_backbone, split_net.h).
+        std::string det_backbone = cfg.get_string("umetrack_backbone", "ncnn_int8"), det_how;
+        int det_check = std::max(0, cfg.get_int("umetrack_backbone_check", 0));
         for (size_t i = 0; i < rig.cameras.size(); ++i) {
             const CameraCalibration& c = rig.cameras[i];
             if (!c.calibrated) continue;
@@ -122,7 +125,7 @@ public:
             }
             if (cam->search && use_meta) {
                 std::string e;
-                if (cam->meta.load(meta_path, threads, e)) {
+                if (cam->meta.load(meta_path, threads, det_backbone, det_check, det_how, e)) {
                     cam->feed = MetaDetector::feed_for(c.name);
                     ++meta_cams;
                 } else {
@@ -141,11 +144,12 @@ public:
         // hands (no landmark check here), as in Meta's own runtime; its hand-existence score is the check.
         meta_direct_ = meta_cams && cfg.get_bool("mediapipe_meta_direct", false);
         meta_only_ = meta_cams && (finder == "meta" || meta_direct_);
-        std::fprintf(stderr, "fht-trackerd: mediapipe: new hands found by %s\n",
+        std::fprintf(stderr, "fht-trackerd: mediapipe: new hands found by %s%s%s\n",
                      !meta_cams ? "the MediaPipe palm detector"
                      : meta_direct_ ? "Meta's hand detector (DET_V81), straight to Meta's tracking model"
                      : meta_only_ ? "Meta's hand detector (DET_V81) only"
-                                  : "the MediaPipe palm detector plus Meta's hand detector (DET_V81)");
+                                  : "the MediaPipe palm detector plus Meta's hand detector (DET_V81)",
+                     meta_cams ? "; the detector runs in " : "", meta_cams ? det_how.c_str() : "");
         last_log_ = last_debug_ = Clock::now();
         return true;
     }
@@ -456,7 +460,7 @@ private:
         if (std::chrono::duration<double>(now - last_log_).count() > 2.0) {
             std::string line;
             for (auto& c : cams_) {
-                char b[200];
+                char b[400];
                 auto st = [](const Track& t) -> std::string {
                     if (!t.active) return "-";
                     char s[16];
@@ -464,12 +468,14 @@ private:
                     return s;
                 };
                 std::string a = st(c->tracks[0]), bb = st(c->tracks[1]);
-                std::snprintf(b, sizeof(b), " %s: %s %s (search %.1f ms x%d, landmarks %.1f ms x%d, handoffs %d%s)", c->name.c_str(),
+                std::string chk = c->meta.loaded() ? c->meta.check() : "";
+                std::snprintf(b, sizeof(b), " %s: %s %s (search %.1f ms x%d, landmarks %.1f ms x%d, handoffs %d%s%s%s)", c->name.c_str(),
                               a.c_str(), bb.c_str(), c->detect_runs ? c->detect_ms / c->detect_runs : 0.0, c->detect_runs,
                               c->landmark_runs ? c->landmark_ms / c->landmark_runs : 0.0, c->landmark_runs, c->seeds,
-                              c->false_skipped ? (", " + std::to_string(c->false_skipped) + " known non-hands skipped").c_str() : "");
-                c->false_skipped = 0;
+                              c->false_skipped ? (", " + std::to_string(c->false_skipped) + " known non-hands skipped").c_str() : "",
+                              chk.empty() ? "" : "; ", chk.c_str());
                 line += b;
+                c->false_skipped = 0;
                 c->detect_ms = c->landmark_ms = 0;
                 c->detect_runs = c->landmark_runs = c->seeds = 0;
             }

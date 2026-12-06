@@ -49,13 +49,16 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
 - **Cores.** Tracking and the model's threads stay on the fastest cores the tracker is given (`tracker_cpus`, default
   `auto`: cpu2-4 on the Frame, whose cpu0-1 are slow little cores where the model takes ~5x as long). Hand search
   uses every core. The log's `cpu:` line shows where tracking frames ran.
-- **Image backbone in ncnn.** The tracking network's convolutions over each 96x96 crop (~96% of its work) run in
-  [ncnn](https://github.com/Tencent/ncnn), 8-bit, and the rest in ONNX Runtime (`umetrack_backbone`, default
-  `ncnn_int8`; `src/backends/umetrack/hand_net.h`): network 15 ms instead of 28 ms for both hands, as accurate as
-  ONNX Runtime's int8. The PC installer splits the models (`tools/umetrack/split_backbone.py`), and `frame_install.sh`
-  builds ncnn (`installer/build_ncnn.sh`) and makes the 8-bit backbone with ncnn's `ncnn2int8` from the int8 model's
-  scales. Without ncnn or those files the whole network runs in ONNX Runtime, and the log says why.
-  `umetrack_backbone_check = N` compares every Nth run with the float network and logs the difference.
+- **Image backbones in ncnn.** The convolutions over each camera crop, most of the work of the tracking network and
+  of Meta's hand detector, run in [ncnn](https://github.com/Tencent/ncnn), 8-bit, and the rest in ONNX Runtime
+  (`umetrack_backbone`, default `ncnn_int8`; `src/backends/split_net.h`). Tracking network: 15 ms instead of 28 ms for
+  both hands, as accurate as ONNX Runtime's int8. Hand search: 18.6 ms instead of 62 ms per pass, partly because the
+  detector's two unused (black) camera inputs are worked out once and remembered; its scores stay within ~0.04 of
+  ONNX Runtime's int8 model, and with hands going in and out of view it turned about the same share of finds into
+  hands. The PC installer splits the models (`tools/umetrack/split_backbone.py`), and `frame_install.sh` builds ncnn
+  (`installer/build_ncnn.sh`) and makes the 8-bit backbones with ncnn's `ncnn2int8` from the int8 models' scales.
+  Without ncnn or those files the whole networks run in ONNX Runtime, and the log says why. `umetrack_backbone_check
+  = N` compares every Nth run with the whole network in ONNX Runtime and logs the difference.
 - **Output.** `wire::Packet` over UDP to `127.0.0.1:<pc_driver_port>` (the Frame's own driver) and to the PC.
   Same packets as `fht_fakehand`. The PC is found by itself (`pc_host = auto`, the default): the PC's driver
   broadcasts a small hello (`wire::Hello`, "FHTP") to the head-pose port every 2 s, on every network the PC is on,

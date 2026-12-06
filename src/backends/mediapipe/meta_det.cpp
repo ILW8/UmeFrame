@@ -22,8 +22,28 @@ bool mirrored(const std::string& o) { return o == "flip_h" || o == "flip_v"; }
 bool transposed(const std::string& o) { return o == "rot90cw" || o == "rot90ccw"; }
 }  // namespace
 
-bool MetaDetector::load(const std::string& path, int threads, std::string& error) {
-    if (!session_.load(path, threads, error)) return false;
+bool MetaDetector::load(const std::string& path, int threads, const std::string& backbone, int check_every,
+                        std::string& how, std::string& error) {
+    // det_v81_int8.onnx -> det_v81_backbone(_int8).ncnn.*, det_v81_head.onnx (tools/umetrack/split_backbone.py)
+    std::string base = path.substr(0, path.size() - (path.size() > 10 && path.compare(path.size() - 10, 10, "_int8.onnx") == 0 ? 10 : 5));
+    Backbone::Precision p = Backbone::Precision::Int8;
+    how = "ONNX Runtime";
+    if (backbone != "onnx") {
+        std::string e;
+        auto bb = std::make_shared<Backbone>();
+        // Two threads: the two searched cameras side by side (the empty slots cost nothing, split_net.h).
+        if (!Backbone::precision_of(backbone, p))
+            how += " (umetrack_backbone = " + backbone + " isn't onnx, ncnn_fp16 or ncnn_int8)";
+        else if (bb->load(base + (p == Backbone::Precision::Int8 ? "_backbone_int8" : "_backbone"), p, 2, e) &&
+                 net_.load_split(bb, base + "_head.onnx", threads, e))
+            how = "ncnn (" + backbone + ") + ONNX Runtime";
+        else
+            how += " (" + e + ")";
+    }
+    if (!net_.split() && !net_.load(path, threads, error)) return false;
+    check_every_ = 0;
+    std::string e;
+    if (net_.split() && check_every > 0 && whole_.load(path, 1, e)) check_every_ = check_every;
     in_ = {"images", {1, kSlots, kH, kW}, std::vector<float>(static_cast<size_t>(kSlots) * kH * kW, 0.0f)};
     xy_ = {"hand_xy", {}, {}};
     size_ = {"hand_size", {}, {}};
@@ -114,7 +134,34 @@ std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std
     }
     std::vector<Tensor*> outs = {&xy_, &size_, &score_};
     std::string err;
-    if (!session_.run({&in_}, outs, err)) return out;
+    if (!net_.run({&in_}, outs, err)) return out;
+    if (check_every_ && ++check_tick_ % check_every_ == 0) {
+        // The same input through the whole model in ONNX Runtime: how far the scores and positions are apart, and
+        // whether the two agree on what counts as a find (score >= min_score), for the used slots.
+        Tensor wxy{"hand_xy", {}, {}}, wsize{"hand_size", {}, {}}, wscore{"hand_score", {}, {}};
+        std::vector<Tensor*> wouts = {&wxy, &wsize, &wscore};
+        if (whole_.run({&in_}, wouts, err) && wscore.data.size() == score_.data.size() && wxy.data.size() == xy_.data.size()) {
+            std::lock_guard<std::mutex> lk(check_m_);
+            ++check_runs_;
+            for (int s = 0; s < kSlots; ++s) {
+                if (!used[s]) continue;
+                for (int side = 0; side < 2; ++side) {
+                    int i = s * 2 + side;
+                    double d = std::fabs(score_.data[i] - wscore.data[i]);
+                    check_score_ += d;
+                    check_score_max_ = std::max(check_score_max_, d);
+                    ++check_n_;
+                    bool a = score_.data[i] >= min_score, b = wscore.data[i] >= min_score;
+                    if (!a && !b) continue;
+                    ++check_finds_;
+                    check_agree_ += a == b;
+                    if (a && b)
+                        check_px_max_ = std::max<double>(check_px_max_, std::hypot((xy_.data[i * 2] - wxy.data[i * 2]) * kW,
+                                                                                   (xy_.data[i * 2 + 1] - wxy.data[i * 2 + 1]) * kH));
+                }
+            }
+        }
+    }
     for (size_t n = 0; n < views.size(); ++n) {
         int slot = slot_of[n];
         if (slot < 0) continue;
@@ -138,6 +185,17 @@ std::vector<std::vector<MetaDetector::Found>> MetaDetector::find_multi(const std
     }
     last_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return out;
+}
+
+std::string MetaDetector::check() {
+    std::lock_guard<std::mutex> lk(check_m_);
+    if (!check_runs_) return "";
+    char b[200];
+    std::snprintf(b, sizeof(b), "detector check x%d: score off by %.3f avg (%.3f max), finds agree %d of %d, position off by %.1f px max",
+                  check_runs_, check_n_ ? check_score_ / check_n_ : 0.0, check_score_max_, check_agree_, check_finds_, check_px_max_);
+    check_runs_ = check_n_ = check_agree_ = check_finds_ = 0;
+    check_score_ = check_score_max_ = check_px_max_ = 0;
+    return b;
 }
 
 }  // namespace fht::mediapipe

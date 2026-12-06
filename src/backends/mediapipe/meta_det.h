@@ -7,11 +7,12 @@
 // slot and orientation, set per camera name below (from that search). Outputs per slot and hand (0 left, 1 right):
 // position (0-1 of the slot's image), a size (~hand width / image width), and a presence score (Meta cuts at 0.6).
 #pragma once
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "backends/mediapipe/mp_hands.h"
-#include "backends/ort_session.h"
+#include "backends/split_net.h"
 
 namespace fht::mediapipe {
 
@@ -37,7 +38,12 @@ public:
         std::vector<float> turns_deg = {180, 90, 270, 0};
     };
 
-    bool load(const std::string& path, int threads, std::string& error);
+    // `backbone` (umetrack_backbone): ncnn_int8 / ncnn_fp16 run the per-camera convolutions in ncnn (split_net.h) from
+    // the files split off next to the model (det_v81_backbone*.ncnn.*, det_v81_head.onnx), onnx the whole model in
+    // ONNX Runtime; without those files it's the whole model too. `how` says which, for the log. `check_every`
+    // (umetrack_backbone_check): split, every Nth pass also runs the whole model in ONNX Runtime to compare (check()).
+    bool load(const std::string& path, int threads, const std::string& backbone, int check_every, std::string& how,
+              std::string& error);
     bool loaded() const { return loaded_; }
     // Best feed per Frame camera (dev/det_order_search.py); unknown cameras: slot 0, as is.
     static Feed feed_for(const std::string& camera);
@@ -52,9 +58,16 @@ public:
     };
     std::vector<std::vector<Found>> find_multi(const std::vector<View>& views, float min_score);
     double last_ms = 0;
+    // The comparison with the whole model since the last call ("" if none ran), and reset.
+    std::string check();
 
 private:
-    OrtSession session_;
+    SplitNet net_;
+    OrtSession whole_;  // umetrack_backbone_check: the whole model in ONNX Runtime
+    int check_every_ = 0, check_tick_ = 0;
+    std::mutex check_m_;  // the counts: written by the search, read by the log
+    int check_runs_ = 0, check_n_ = 0, check_agree_ = 0, check_finds_ = 0;
+    double check_score_ = 0, check_score_max_ = 0, check_px_max_ = 0;
     Tensor in_, xy_, size_, score_;
     bool loaded_ = false;
 };
