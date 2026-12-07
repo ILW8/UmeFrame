@@ -163,6 +163,12 @@ public:
         half_rate_ = cfg.get_bool("umetrack_half_rate", true);  // on by default since 2026-11-24 (Minty's tuning)
         half_speed_ = static_cast<float>(cfg.get_double("umetrack_half_rate_speed", 0.10));
         half_finger_ = static_cast<float>(cfg.get_double("umetrack_half_rate_finger_mm", 3.0)) * 0.001f;
+        // Fast camera mode (no dark frames, 45-90 a second): a steady hand needs a real frame only this often; the
+        // motion model fills the frames between (more frames skipped in a row at higher rates). 0 = as at 30 a second.
+        fast_steady_ms_ = static_cast<float>(cfg.get_double("umetrack_fast_steady_ms", 33.0));
+        // With the motion model: a hand under this speed (m/s; fingers under twice the half-rate limit) skips every
+        // other frame, the model filling the one between (at 30 a second and in fast camera mode). 0 = off.
+        mid_speed_ = static_cast<float>(cfg.get_double("umetrack_mid_rate_speed", 0.30));
         // Resting hands (power): a hand low in your view (wrist more than umetrack_low_hand_m below your eyes, in
         // the head's frame: at your side or in your lap while you look ahead) with the thumb away from the index
         // runs the network every other frame even while it moves. Looking at the hand, raising it, or bringing the
@@ -172,6 +178,7 @@ public:
         low_thumb_mm_ = static_cast<float>(cfg.get_double("microgesture_thumb_mm", 30));  // the same "thumb near" as taps
         idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
         idle_search_ms_ = cfg.get_double("idle_search_ms", 100);
+        held_search_ms_ = cfg.get_double("idle_search_held_ms", 500);
         // A find closer than this (degrees, seen from the head) to a hand already followed is that hand.
         dup_deg_ = static_cast<float>(cfg.get_double("umetrack_duplicate_deg", 10));
         // A guessed hand whose existence score is below this on its first frames is dropped at once (0 = wait the
@@ -267,6 +274,9 @@ public:
                           : " (UmeTrack files go in " + dir + ")";
             return false;
         }
+        // 100 ms idle searches suit ncnn's ~20 ms search; in ONNX Runtime alone (~60 ms) keep the old 200 ms, so a
+        // headset without ncnn doesn't spend more while idle than before (unless idle_search_ms is set).
+        if (backbone_mode_ == "onnx" && !cfg.has("idle_search_ms")) idle_search_ms_ = 200;
         check_every_n_ = backbone_mode_ == "onnx" ? 0 : std::max(0, cfg.get_int("umetrack_backbone_check", 0));
         if (check_every_n_) {
             std::string e;
@@ -339,7 +349,9 @@ public:
             error += " (hand sizing model; set umetrack_hand_scale to a number to skip it)";
             return false;
         }
-        if (!checker_.load(mp_dir, cfg.get_string("mediapipe_model", "lite") != "full", 1, error)) return false;
+        if (!checker_.load(mp_dir, cfg.get_string("mediapipe_model", "lite") != "full", 1, error,
+                           cfg.get_string("mediapipe_engine", "ncnn")))
+            return false;
         finder_ = make_mediapipe_backend();
         Config fcfg = cfg;
         // Pure Meta (the default when its models are installed): with Meta's tracking model (it scores whether a
@@ -402,7 +414,29 @@ public:
             for (int s = 0; s < 2; ++s) {
                 bool now = in.paused & (1 << s), was = paused_ & (1 << s);
                 if (now && !was) drop(s, "controller in hand");
-                if (!now && was) last_search_ = Clock::time_point{};  // controller put down: look for the hand at once
+                // Controller resting (maybe put down): look for the hand at once (then every idle_search_ms while
+                // it rests, start_background()).
+                if (!now && was) {
+                    auto t = Clock::now();
+                    last_search_ = Clock::time_point{};
+                    bool first = t - last_fast_[s] > std::chrono::seconds(5);
+                    if (first) last_fast_[s] = t;
+                    // While held, finds of the hand around the controller were turned down by the model, and their
+                    // spots rested: the hand that just let go was then skipped there for up to 1.5 s (Minty,
+                    // 2026-12-06: dozens of "recent non-hand spot" skips right before each switch). Forget the
+                    // spots around the controller (others stay), and treat it as where this hand was just lost
+                    // (no new rest spots there for 3 s). Same once-per-5 s limit: in a game it would otherwise
+                    // keep the model re-checking the gripping hand at every rest.
+                    if (first && room_ && (ctl_valid_ & (1 << s))) {
+                        Vec3 c = ctl_[s];
+                        rest_spots_.erase(std::remove_if(rest_spots_.begin(), rest_spots_.end(),
+                                                         [&](const Spot& sp) { return distance(sp.pos, c) < 0.30f; }),
+                                          rest_spots_.end());
+                        lost_pos_[s] = c;
+                        lost_at_[s] = t;
+                        lost_valid_[s] = true;
+                    }
+                }
             }
             paused_ = in.paused;
         }
@@ -426,7 +460,12 @@ public:
         frame_searching_ = bg_.valid();  // a search/check from an earlier frame is still running
         ++frame_;
         int64_t ts = in.frames.empty() ? 0 : in.frames[0].timestamp_ns;
+        if (cur_ts_ && ts > cur_ts_ && ts - cur_ts_ < 100'000'000) {  // the cameras' frame interval, smoothed
+            float dt = static_cast<float>(ts - cur_ts_) * 1e-9f;
+            frame_dt_ = frame_dt_ > 0 ? frame_dt_ + 0.05f * (dt - frame_dt_) : dt;
+        }
         cur_ts_ = ts;
+        update_steady_skips();
         // Room space when the SteamVR driver sends head poses: hands stay put when the head turns, so crops land on
         // them and UmeTrack's memory sees real hand motion. Without head poses, everything is head-relative.
         if (in.head_valid != room_) {
@@ -459,22 +498,29 @@ public:
             ++stats_.hand_frames;
             // With the motion model, only once it has a prediction to fill the skipped frame with.
             bool emm_ready = !emm_on_ || (emm_fill_ && t.emm_n >= 2 && t.emm_ts && cur_ts_ > t.emm_ts);
-            // A second skip in a row (umetrack_emm_third_rate) only while the motion model says the hand stays steady.
-            bool again = third_rate_ && emm_ready && t.skip_run == 1 && emm_still(t);
+            // More skips in a row (umetrack_emm_third_rate; fast camera mode: up to umetrack_fast_steady_ms between
+            // real frames) only while the motion model says the hand stays steady.
+            const float hf = half_finger_ * finger_scale_;
+            const bool steady_now = length(t.vel) < half_speed_ && t.finger_move < hf;
+            // Middle tier (with the motion model): a hand moving at a moderate pace skips one frame, never two in a
+            // row; the frame between is the model's prediction one frame ahead.
+            const bool mid_now = !steady_now && mid_speed_ > 0 && emm_on_ && emm_fill_ && length(t.vel) < mid_speed_ &&
+                                 t.finger_move < 2 * hf;
+            bool again = steady_now && t.skip_run >= 1 && t.skip_run < max_skips_ && emm_ready && emm_on_ && emm_still(t);
             bool settled = emm_ready && (t.skip_run == 0 || again) && !t.guess && t.frames > 10 && t.doubt == 0;
             // Not while Meta's gesture model runs and the thumb is near the index: a tap or swipe starts with small
             // movements (under the finger threshold), and the model wants every frame (as resting hands, below).
             bool gesture_ready = mg_.active() && thumb_to_index_mm(t.mp) <= std::max(low_thumb_mm_, 1.0f);
-            if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ && length(t.vel) < half_speed_ &&
-                t.finger_move < half_finger_) {
+            if (settled && half_rate_ && !gesture_ready && t.sigma > 0 && t.sigma < confident_sigma_ &&
+                (steady_now || (mid_now && t.skip_run == 0))) {
                 t.skip = t.skipped_last = true;
-                if (++t.skip_run == 2) ++stats_.second_skipped;
-                ++stats_.half_skipped;
+                if (++t.skip_run >= 2) ++stats_.second_skipped;
+                ++(steady_now ? stats_.half_skipped : stats_.mid_skipped);
                 continue;
             }
             if (settled && low_hand_m_ > 0 && is_low(t)) {
                 t.skip = t.skipped_last = true;
-                if (++t.skip_run == 2) ++stats_.second_skipped;
+                if (++t.skip_run >= 2) ++stats_.second_skipped;
                 ++stats_.low_skipped;
                 continue;
             }
@@ -754,9 +800,26 @@ private:
         std::vector<Measure> measures;
         BackendOutput found;
         double search_ms = 0, check_ms = 0;
+        int search_on = 0;  // where the search ran (sampled at its start and end): 0 fast cores, 1 slow, 2 both
         Pose world_from_head;  // at this job's frame
         bool room = false;
     };
+
+    // " (fast cores 24 ms x7, slow cores 52 ms x3, both 30 ms x1)": where searches ran (the Frame's slow cores are
+    // cpu0-1; searches may use them so tracking keeps the fast ones). Empty when every search ran on fast cores.
+    std::string search_where() const {
+        if (!stats_.where_n[1] && !stats_.where_n[2]) return "";
+        static const char* name[3] = {"fast cores", "slow cores", "both"};
+        std::string out;
+        for (int k = 0; k < 3; ++k) {
+            if (!stats_.where_n[k]) continue;
+            char b[64];
+            std::snprintf(b, sizeof b, "%s%s %.0f ms x%d", out.empty() ? " (" : ", ", name[k],
+                          stats_.where_ms[k] / stats_.where_n[k], stats_.where_n[k]);
+            out += b;
+        }
+        return out + ")";
+    }
 
     void collect_background() {
         if (!bg_.valid() || bg_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
@@ -764,6 +827,8 @@ private:
         if (job->search) {
             stats_.search_ms += job->search_ms;
             ++stats_.searches;
+            stats_.where_ms[job->search_on] += job->search_ms;
+            ++stats_.where_n[job->search_on];
         }
         stats_.check_ms += job->check_ms;
         for (const auto& c : job->checks) {
@@ -909,6 +974,25 @@ private:
         if ((tracks_[0].active && !tracks_[0].guess) || (tracks_[1].active && !tracks_[1].guess)) last_hand_ = now;
         bool quiet = idle_search_ms_ > 0 && std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
         bool idle = !any && quiet;  // a guess being checked is looked after at the normal pace
+        // How often to look with no hand followed (0 = back to back). A controller moving in a hand: every
+        // idle_search_held_ms (finding the other hand can wait; ~1 W of searching otherwise, about half a watt
+        // with it, Minty 2026-12-06). A held controller resting (maybe put down): every idle_search_ms for as long
+        // as it rests. (A 1.5 s window after each rest, at most once every 5 s, missed put-downs that came soon
+        // after a rest in the hand: 4.9 and 10.5 s to the hands, against ~2 s otherwise.)
+        bool resting = (in.held & ~in.paused & 3) != 0;
+        bool holding = held_search_ms_ > 0 && (in.held & 3) && !resting;
+        double pace = 0;
+        if (!any) {
+            if (resting) pace = idle_search_ms_;
+            else if (holding) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
+            else if (idle) pace = idle_search_ms_;
+        }
+        bool any_held = held_search_ms_ > 0 && (in.held & 3);  // logged per pick-up, not per rest in the hand
+        if (any_held != holding_logged_) {
+            holding_logged_ = any_held;
+            if (any_held) std::fprintf(stderr, "fht-trackerd: umetrack: a controller is in a hand: searching every %.0f ms "
+                                       "while no hand is followed (%.0f ms while it rests)\n", held_search_ms_, idle_search_ms_);
+        }
         if (quiet != idle_logged_) {  // logged when real hands go and come, not for every guess in between
             idle_logged_ = quiet;
             if (quiet) std::fprintf(stderr, "fht-trackerd: umetrack: no hands for %.0f s: searching every %.0f ms (idle)\n",
@@ -917,7 +1001,7 @@ private:
         double interval = search_interval_ms_;
         if (after_find_s_ > 0 && std::chrono::duration<double>(now - last_seed_).count() < after_find_s_)
             interval = std::min(interval, after_find_ms_);
-        job->search = free_side && (idle ? since >= idle_search_ms_ : !any || doubtful || since >= interval);
+        job->search = free_side && (pace > 0 ? since >= pace : !any || doubtful || since >= interval);
         for (int side = 0; side < 2; ++side) {
             Track& t = tracks_[side];
             // Meta's tracker has no separate presence model (the pose network says whether there's a hand). We keep
@@ -961,8 +1045,11 @@ private:
 #endif
             if (j->search) {
                 auto t0 = Clock::now();
+                bool slow0 = is_slow_cpu(current_cpu());
                 j->found = finder_->process(j->in);
                 j->search_ms = ms_since(t0);
+                bool slow1 = is_slow_cpu(current_cpu());
+                j->search_on = slow0 && slow1 ? 1 : slow0 || slow1 ? 2 : 0;
             }
             if (!j->checks.empty() || !j->measures.empty()) {
                 std::vector<const CameraFrame*> img(cams_.size(), nullptr);
@@ -1629,11 +1716,11 @@ private:
         }
         int n = std::max(1, stats_.frames);
         std::fprintf(stderr,
-                     "fht-trackerd: umetrack:%s crops %.1f ms, network %.1f ms | background: checks %.1f ms x%d, search %.1f ms x%d, "
+                     "fht-trackerd: umetrack:%s crops %.1f ms, network %.1f ms | background: checks %.1f ms x%d, search %.1f ms x%d%s, "
                      "new %d%s%s%s, dropped %d%s%s%s%s%s\n",
                      hands.empty() ? " no hands |" : hands.c_str(), stats_.crop_ms / n, stats_.net_ms / n,
                      stats_.checks ? stats_.check_ms / stats_.checks : 0.0, stats_.checks,
-                     stats_.searches ? stats_.search_ms / stats_.searches : 0.0, stats_.searches, stats_.seeds,
+                     stats_.searches ? stats_.search_ms / stats_.searches : 0.0, stats_.searches, search_where().c_str(), stats_.seeds,
                      stats_.relabels ? (" (" + std::to_string(stats_.relabels) + " side corrected)").c_str() : "",
                      stats_.refound ? (" (" + std::to_string(stats_.refound) + " re-found while doubtful)").c_str() : "",
                      ((stats_.dupes ? ", " + std::to_string(stats_.dupes) + " finds of a hand already followed skipped" : std::string()) +
@@ -1646,12 +1733,13 @@ private:
                       (stats_.near_controller ? ", " + std::to_string(stats_.near_controller) + " finds next to a held controller skipped" : "") +
                       (stats_.strayed ? ", " + std::to_string(stats_.strayed) + " strayed hands moved back to where MediaPipe sees them" : "") +
                       (stats_.rest_skipped ? ", " + std::to_string(stats_.rest_skipped) + " finds at a recent non-hand spot skipped" : "") +
-                      (stats_.half_skipped || stats_.low_skipped
+                      (stats_.half_skipped || stats_.low_skipped || stats_.mid_skipped
                            ? ", network skipped on " +
-                                 std::to_string(100 * (stats_.half_skipped + stats_.low_skipped) / std::max(1, stats_.hand_frames)) +
-                                 "% of hand frames (steady " + std::to_string(stats_.half_skipped) + ", resting low " +
-                                 std::to_string(stats_.low_skipped) +
-                                 (third_rate_ ? ", second in a row " + std::to_string(stats_.second_skipped) : std::string()) + ")"
+                                 std::to_string(100 * (stats_.half_skipped + stats_.low_skipped + stats_.mid_skipped) /
+                                                std::max(1, stats_.hand_frames)) +
+                                 "% of hand frames (steady " + std::to_string(stats_.half_skipped) + ", moving slowly " +
+                                 std::to_string(stats_.mid_skipped) + ", resting low " + std::to_string(stats_.low_skipped) +
+                                 (max_skips_ > 1 ? ", more than one in a row " + std::to_string(stats_.second_skipped) : std::string()) + ")"
                            : ""))
                          .c_str());
         if (emm_on_ && stats_.emm_runs)
@@ -1705,11 +1793,13 @@ private:
 
     struct Stats {
         double crop_ms = 0, net_ms = 0, check_ms = 0, search_ms = 0;
+        double where_ms[3] = {0, 0, 0};  // search time by where it ran: fast cores, slow cores, both
+        int where_n[3] = {0, 0, 0};
         int guesses_kept = 0, guesses_rejected = 0;
         int emm_bridged = 0, emm_crops = 0, emm_runs = 0, emm_ahead = 0, emm_filled = 0, ahead_err_n = 0;
         double ahead_err = 0, ahead_err_max = 0, ahead_tip_err = 0;
         double ahead2_err = 0, ahead2_err_max = 0, ahead2_tip_err = 0, ahead_steady = 0, ahead2_steady = 0, ahead2_steady_max = 0;
-        int ahead2_err_n = 0, ahead_steady_n = 0, ahead2_steady_n = 0, second_skipped = 0;
+        int ahead2_err_n = 0, ahead_steady_n = 0, ahead2_steady_n = 0, second_skipped = 0, mid_skipped = 0;
         double emm_ms = 0;
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
             out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
@@ -1762,16 +1852,40 @@ private:
         Clock::time_point until;
     };
     std::vector<Spot> rest_spots_;
+    Clock::time_point last_fast_[2]{};  // last time a held controller's rest cleared rest spots (once per 5 s)
     double search_interval_ms_ = 250;
-    double idle_after_s_ = 5, idle_search_ms_ = 100;
+    double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;
     uint8_t paused_ = 0;  // sides holding a controller (BackendInput::paused)
     uint8_t ctl_valid_ = 0;  // ... and where those controllers are (tracking space), when known
     Vec3 ctl_[2]{};
     bool half_rate_ = false;
     float low_hand_m_ = 0.40f, low_thumb_mm_ = 30.0f;
     float half_speed_ = 0.10f, half_finger_ = 0.003f;
+    // Frame interval and what follows from it: the half-rate finger limit is per frame (set for 30 a second), so it
+    // shrinks with faster frames; in fast camera mode a steady hand may skip several frames in a row.
+    float frame_dt_ = 0, fast_steady_ms_ = 33.0f, finger_scale_ = 1.0f, mid_speed_ = 0.30f;
+    int max_skips_ = 1;
+    bool fast_logged_ = false;
+    void update_steady_skips() {
+        bool fast = frame_dt_ > 0 && frame_dt_ < 0.025f;
+        finger_scale_ = fast ? std::clamp(frame_dt_ / 0.0333f, 0.25f, 1.0f) : 1.0f;
+        int base = third_rate_ ? 2 : 1;
+        int m = base;
+        if (fast && emm_on_ && emm_fill_ && fast_steady_ms_ > 0)
+            m = std::clamp(static_cast<int>(std::lround(fast_steady_ms_ * 0.001f / frame_dt_)) - 1, 1, 5);
+        if (m != max_skips_ || fast != fast_logged_) {
+            if (fast && m > 1)
+                std::fprintf(stderr, "fht-trackerd: umetrack: fast camera mode (a frame every %.1f ms): a steady hand gets "
+                             "a real frame every %d (about every %.0f ms), the motion model fills the rest "
+                             "(umetrack_fast_steady_ms)\n", frame_dt_ * 1000, m + 1, frame_dt_ * 1000 * (m + 1));
+            else if (fast_logged_ && !fast)
+                std::fprintf(stderr, "fht-trackerd: umetrack: normal camera rate again (a frame every %.1f ms)\n", frame_dt_ * 1000);
+            max_skips_ = m;
+            fast_logged_ = fast;
+        }
+    }
     Clock::time_point last_hand_ = Clock::now();
-    bool idle_logged_ = false;
+    bool idle_logged_ = false, holding_logged_ = false;
     int bg_nice_ = 10;
     float dup_deg_ = 10;
     Clock::time_point frame_t0_{};
@@ -1834,7 +1948,7 @@ private:
         if (dt > 0.2f || distance(p[0], t.mp[0]) / dt >= half_speed_) return false;
         float frames = std::max(1.0f, dt / std::max(t.emm_dt, 0.005f));
         for (int j = 1; j < kMpJoints; ++j)
-            if (distance(p[j] - p[0], t.mp[j] - t.mp[0]) / frames >= half_finger_) return false;
+            if (distance(p[j] - p[0], t.mp[j] - t.mp[0]) / frames >= half_finger_ * finger_scale_) return false;
         return true;
     }
 

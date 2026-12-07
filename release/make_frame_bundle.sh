@@ -26,7 +26,7 @@ echo "$VERSION" > "$B/VERSION"
 # Programs and libraries frame_install.sh copies from the build folder
 cp -r "$BUILD/fht" "$B/build/"
 for f in fht-trackerd fht_fakehand fht_calib_show fht_camtap_dump libfht_camtap.so fht_camtest libopenvr_api.so fht_handview fht_settings \
-         fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check; do
+         fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
     [ -f "$BUILD/$f" ] && cp "$BUILD/$f" "$B/build/"
 done
 [ -d "$BUILD/fht_settings_assets" ] && cp -r "$BUILD/fht_settings_assets" "$B/build/"  # the settings page (fonts: OFL, inside)
@@ -45,7 +45,7 @@ cp -r "$REPO/installer/systemd" "$B/src/installer/"
 cp "$REPO/installer/frame_install.sh" "$B/src/installer/"
 cp "$REPO/config/handtracking.example.conf" "$B/src/config/"
 cp "$REPO/drivers/steamvr/driver.example.txt" "$B/src/drivers/steamvr/"
-for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
+for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
 cp "$REPO/LICENSE" "$B/LICENSE"
 # Licenses of what's built into fht_handview: Ultraleap's GenericHand (Apache-2.0), Valve's glove (BSD-3), stb_image
 mkdir -p "$B/licenses"

@@ -5,6 +5,12 @@
   "resource_root": "fht",
   "driver_name": "fht",
   "input_bindingui_mode": "controller_handed",
+  "input_bindingui_left": {
+    "image": "{fht}/icons/fht_hand_left.svg"
+  },
+  "input_bindingui_right": {
+    "image": "{fht}/icons/fht_hand_right.svg"
+  },
   "should_show_binding_errors": true,
   "legacy_binding": "{fht}/input/legacy_bindings_fht_hand.json",
   "input_source": {
@@ -13,8 +19,8 @@
       "value": true,
       "click": true,
       "binding_image_point": [
-        15,
-        25
+        34,
+        18
       ],
       "order": 1
     },
@@ -23,8 +29,8 @@
       "value": true,
       "click": true,
       "binding_image_point": [
-        35,
-        6
+        46,
+        11
       ],
       "order": 2
     },
@@ -33,8 +39,8 @@
       "value": true,
       "click": true,
       "binding_image_point": [
-        47,
-        8
+        57,
+        15
       ],
       "order": 3
     },
@@ -43,8 +49,8 @@
       "value": true,
       "click": true,
       "binding_image_point": [
-        57,
-        15
+        68,
+        27
       ],
       "order": 4
     },
@@ -53,8 +59,8 @@
       "value": true,
       "click": true,
       "binding_image_point": [
-        45,
-        50
+        50,
+        62
       ],
       "order": 5
     },
@@ -62,8 +68,8 @@
       "type": "button",
       "click": true,
       "binding_image_point": [
-        72,
-        39
+        50,
+        94
       ],
       "order": 0
     },
@@ -72,8 +78,8 @@
       "side": "left",
       "skeleton": "/skeleton/hand/left",
       "binding_image_point": [
-        40,
-        50
+        50,
+        72
       ]
     },
     "/input/skeleton/right": {
@@ -81,37 +87,37 @@
       "side": "right",
       "skeleton": "/skeleton/hand/right",
       "binding_image_point": [
-        40,
-        50
+        50,
+        72
       ]
     },
     "/pose/raw": {
       "type": "pose",
       "binding_image_point": [
-        14,
-        16
+        34,
+        18
       ]
     },
     "/pose/tip": {
       "type": "pose",
       "binding_image_point": [
-        14,
-        16
+        34,
+        18
       ]
     },
     "/pose/grip": {
       "type": "pose",
       "binding_image_point": [
-        14,
-        16
+        50,
+        62
       ]
     },
     "/input/thumb_tap": {
       "type": "button",
       "click": true,
       "binding_image_point": [
-        30,
-        30
+        14,
+        42
       ],
       "order": 6
     },
@@ -119,8 +125,8 @@
       "type": "button",
       "click": true,
       "binding_image_point": [
-        50,
-        50
+        62,
+        80
       ],
       "order": 8
     },
@@ -128,8 +134,8 @@
       "type": "joystick",
       "click": true,
       "binding_image_point": [
-        25,
-        20
+        22,
+        47
       ],
       "order": 7,
       "touch": true

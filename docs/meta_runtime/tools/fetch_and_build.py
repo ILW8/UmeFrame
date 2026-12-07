@@ -173,7 +173,10 @@ def open_zip_source(where, cache):
 
 # ------------------------------------------------------------------ archive index
 def list_builds(archive, device):
-    page = archive.rstrip('/') + '/' + device.replace(' ', '_') + '_firmware'
+    # The archive's base URL; its device page (<archive>/Quest_3_firmware) pasted instead works too.
+    sub = device.replace(' ', '_') + '_firmware'
+    base = archive.split('?')[0].rstrip('/')
+    page = base if base.rsplit('/', 1)[-1].lower() == sub.lower() else base + '/' + sub
     log('index:', page)
     txt = urllib.request.urlopen(urllib.request.Request(page, headers=UA), timeout=60).read().decode('utf-8', 'replace')
     builds = {}

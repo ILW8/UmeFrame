@@ -4,7 +4,7 @@ The Frame's Steam Link client has no hand tracking path (probe 2: no hand string
 `/opt/steamvr/tools/vrlink`), so hands reach PC SteamVR through our own driver:
 
 ```
-Frame: fht-trackerd ──UDP 27870 (wire::Packet, ~1.8 KB, 90 Hz)──► PC: driver_fht.dll ──► SteamVR
+Frame: fht-trackerd ──UDP 27870 (wire::Packet, compact: 930 bytes)──► PC: driver_fht.dll ──► SteamVR
 ```
 
 The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type `fht_hand`):
@@ -64,10 +64,9 @@ it has to use those.
   reaching 0 or 1); the finger data still goes every frame. It also no longer sends its own role-changed event,
   which SteamVR refused anyway ("VendorSpecificEvent 108 outside of reserved range").
   That didn't stop it: Steam Link reads whatever holds each hand role on the Frame every frame while a PC game wants
-  input (quiet in the streamed dashboard and while controllers hold the roles), so the fix is `bfr_compat` (hands
-  step out of their roles while streaming with the dashboard closed; off by default because of the role-change
-  cost). Babble could also read `vrlink.previous.txt`, and the per-frame log line has no rate limit, unlike Steam
-  Link's other repeated lines; both are being reported upstream.
+  input (quiet in the streamed dashboard and while controllers hold the roles), so the workaround was `bfr_compat` (hands
+  stepped out of their roles while streaming with the dashboard closed). Removed 2026-12-07: fixed upstream (Steam
+  Link's log and Babble Frame Runtime's update).
 - **Plain** (`input_profile = plain`): `fht_hand_profile.json`, our dashboard bindings and The Lab's only.
 - **SteamVR Home** uses its own generic binding (`tools/steamvr_environments/game/steamtours/cfg/bindings_generic.json`)
   for unknown controllers. It binds the skeleton (`/actions/global/in/handskeletonleft|right`), but Home draws its
@@ -94,6 +93,8 @@ it has to use those.
   local clock by the fastest delivery seen, so late or bunched packets don't change the pace; a late frame is
   extrapolated along the last step for up to `interp_extrapolate_ms` (20). SteamVR gets the shown motion's velocity
   (`interp_velocity`) and can be asked to look further ahead (`interp_predict_ms`). Minty: "finally true smoothness".
+  On a PC (Steam Link) `auto` gives SteamVR the velocity measured over 200 ms and no turn rate
+  (`interp_velocity_window_ms`, `interp_angular_velocity`); the Frame uses 30 ms and the turn rate.
   Log: "interpolation: shown N ms behind".
 - Removed 2026-11-23: `motion = predict` (velocity prediction, rotation prediction and gliding corrections). Once the
   tracker's own choppiness was fixed, it still left 3-5 visible copies of a moving hand; interpolation didn't. Its

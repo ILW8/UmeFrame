@@ -32,15 +32,19 @@ struct HeldSettings {
     int release_ms = 1500;        // the hand takes its side back this long after the controller is put down
     // A held controller stays held while its hand isn't seen (the tracker pauses a hand that holds a controller, so
     // it's usually not seen), until the controller rests: within rest_mm and rest_deg for rest_ms, as when put down.
-    // A controller in a hand never stays that still for long.
+    // Resting alone never releases it (below), it only starts the look for the hand, so this can be short: was 750
+    // ms, 400 since 2026-12-06 (put down -> hands took 5+ s, Minty).
     float rest_mm = 2.0f, rest_deg = 1.0f;
-    int rest_ms = 750;
+    int rest_ms = 400;
     // A resting controller isn't released on its own: a controller held very still (aiming, watching) rests too, and
     // releasing it flipped a tester's game to the hands (2026-12-01). Resting, the tracker looks for that hand
-    // (looking()): seen away from the controller for away_ms = put down; seen at it = still held; not seen for
-    // rest_no_hand_ms of rest = put down (the hands are out of view, so it doesn't matter who has the side).
+    // (looking()): seen away from the controller for away_ms = put down; seen at it = still held. Not seen at all:
+    // still held, unless rest_no_hand_ms > 0 (then put down after that much rest). That used to be 4 s, but a hand
+    // wrapped around a controller is mostly hidden and rarely found, so a controller held still for 4 s in a game
+    // flipped to the hands every 10-40 s (Minty, Portal 2, 2026-12-06: no hand seen at any of them). A put-down
+    // controller still hands over as soon as the hand shows up away from it.
     int away_ms = 300;
-    int rest_no_hand_ms = 4000;
+    int rest_no_hand_ms = 0;
 };
 
 // One side: is a controller in this hand?
@@ -74,7 +78,8 @@ public:
             // often a false find or the other hand, and letting go on it flipped a tester's held controller 13
             // times in 3 minutes (2026-11-30).
             if (palm_seen) near = distance(palm, controller_pos) < s_.hold_radius_m || (held && !resting);
-            else if (held) near = !resting || now - anchor_t_ < std::chrono::milliseconds(s_.rest_no_hand_ms);
+            else if (held) near = !resting || s_.rest_no_hand_ms <= 0 ||
+                                  now - anchor_t_ < std::chrono::milliseconds(s_.rest_no_hand_ms);
             else near = length(controller_vel) > s_.moving_mps;  // in use, and the hand holding it isn't seen
         }
         if (near) held_until_ = now + std::chrono::milliseconds(s_.release_ms);
@@ -82,7 +87,9 @@ public:
         else if (resting) held_until_ = std::min(held_until_, now + std::chrono::milliseconds(s_.away_ms));  // seen away
         looking_ = controller && resting && now < held_until_;
         bool held_now = now < held_until_;
-        if (held && !held_now) {  // why it was let go, for the log (tuning the timings)
+        bool let_go = was_held_ && !held_now;  // held_until_ often runs out between calls, so not `held && !held_now`
+        was_held_ = held_now;
+        if (let_go) {  // why it was let go, for the log (tuning the timings)
             int rest_ms = anchor_ok_ ? static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                             now - anchor_t_).count()) : -1;
             const char* what = !controller ? "the controller lost tracking"
@@ -103,7 +110,7 @@ private:
     HeldSettings s_;
     HandoverClock::time_point held_until_{}, anchor_t_{};
     Vec3 anchor_{}, anchor_dir_{};
-    bool anchor_ok_ = false, looking_ = false;
+    bool anchor_ok_ = false, looking_ = false, was_held_ = false;
     char why_[96] = "";
 };
 

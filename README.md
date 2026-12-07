@@ -90,8 +90,9 @@ UmeFrame doesn't ship any hand tracking model of its own. The installer builds o
    if it sees one.
 
 The download's `README.txt` has every option, including installing without questions, PC only or Frame only.
-To update, run the newer installer the same way: it reuses the models it built before. To remove everything:
-`install.bat --target steamos@<frame address> --uninstall` (your settings files are kept).
+To update, run the newer installer the same way: it reuses the models it built before. To remove it: run
+`uninstall.bat` (Linux: `./uninstall.sh`). It asks whether to remove it from the Frame, this PC or both, and whether
+to keep your settings files for a later reinstall.
 
 ## Using it
 
@@ -124,7 +125,7 @@ and whether your hands or your controllers come first while streaming to a PC. M
 |---|---|
 | No hands on the Frame | Open the settings page: is tracking on? Check the tracker's log: `journalctl --user -u fht-trackerd -f` on the Frame. |
 | No hands in PC games | Look in SteamVR's `vrserver.txt` on the PC for lines starting `[fht]`. `[fht] listening on UDP` means the driver loaded; if hands never arrive, check your firewall allows SteamVR on UDP 27870. |
-| Babble Frame Runtime loses the PC after a few minutes of streaming | Turn on **BFR compatibility** on the settings page, or give Babble your PC's address by hand. With it on, opening the dashboard by hand while streaming is limited to about 40 times a session (restart SteamVR to reset); a controller button has no limit. |
+| Babble Frame Runtime loses the PC after a few minutes of streaming | Update Babble Frame Runtime and SteamVR: both have fixed it. |
 | A controller doesn't reach the PC while streaming | Steam Link only shares controllers that are on when streaming starts: turn them on first. Or set **While streaming to a PC** to **Controllers** on the settings page: controllers can then join any time, but the Frame's own windows need a controller while streaming. |
 | Hands drop out | Light helps: very dark or very bright rooms make tracking harder. Keep your hands in front of you, not low at your sides. |
 

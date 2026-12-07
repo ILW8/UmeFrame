@@ -57,9 +57,19 @@ Only one program can receive camtap frames: stop the daemon before running `fht_
   ONNX Runtime's int8 model, and with hands going in and out of view it turned about the same share of finds into
   hands. The PC installer splits the models (`tools/umetrack/split_backbone.py`), and `frame_install.sh` builds ncnn
   (`installer/build_ncnn.sh`) and makes the 8-bit backbones with ncnn's `ncnn2int8` from the int8 models' scales.
-  Without ncnn or those files the whole networks run in ONNX Runtime, and the log says why. `umetrack_backbone_check
+  Without ncnn or those files the whole networks run in ONNX Runtime, and the log says why. Meta's models installed
+  before ncnn came in have no split, and an update that keeps the models doesn't send them again: both PC installers
+  then check the Frame and offer to add the split from the copy built on the PC (no rebuild, same models, the model
+  choice untouched), and `frame_install.sh` prints a note if it's still missing. `umetrack_backbone_check
   = N` compares every Nth run with the whole network in ONNX Runtime and logs the difference.
-- **Output.** `wire::Packet` over UDP to `127.0.0.1:<pc_driver_port>` (the Frame's own driver) and to the PC.
+- **MediaPipe in ncnn.** MediaPipe's palm detector and landmark model (the hand finder without Meta's models, and
+  the presence checks) run whole in ncnn (`mediapipe_engine`, default `ncnn`; `src/backends/ncnn_net.h`), from
+  `.ncnn` files shipped next to the ONNX ones (`tools/convert_mediapipe_ncnn.py`). Results match ONNX Runtime's
+  within about a pixel (`tests/test_models.cpp`). Without ncnn or those files they run in ONNX Runtime; the log's
+  `mediapipe: palm detector and landmarks in ...` line says which.
+- **Output.** `wire::Packet` over UDP to `127.0.0.1:<pc_driver_port>` (the Frame's own driver) and to the PC, in its
+  compact form (`encode_packet`, 930 bytes: one network packet; the raw 1802-byte form was split in two and lost
+  whole if either half was). Drivers read both forms.
   Same packets as `fht_fakehand`. The PC is found by itself (`pc_host = auto`, the default): the PC's driver
   broadcasts a small hello (`wire::Hello`, "FHTP") to the head-pose port every 2 s, on every network the PC is on,
   and the tracker sends to that PC. With two setups on one network it stays with its PC while that one keeps

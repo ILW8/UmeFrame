@@ -73,17 +73,18 @@ hand_priority_lost = -1000
 # while that hand isn't seen. The hand takes its side back once it's been seen away from the controller for
 # controller_release_ms. A controller that rests (within controller_rest_mm and controller_rest_deg for
 # controller_rest_ms) may be put down or just held very still, so the tracker then looks for that hand: seen away from
-# the controller for controller_away_ms = put down; seen at it = still held; not seen for controller_rest_no_hand_ms
-# of rest = put down.
+# the controller for controller_away_ms = put down; seen at it = still held; not seen at all = still held (a hand
+# around a controller is rarely seen, so one held still in a game kept flipping to the hands). Set
+# controller_rest_no_hand_ms (e.g. 4000) to count a controller as put down after that much rest with no hand seen.
 controllers_with_hands = true
 controller_hold_radius_m = 0.15
 controller_moving_mps = 0.10
 controller_release_ms = 1500
 controller_rest_mm = 2
 controller_rest_deg = 1
-controller_rest_ms = 750
+controller_rest_ms = 400
 controller_away_ms = 300
-controller_rest_no_hand_ms = 4000
+controller_rest_no_hand_ms = 0
 # Once a controller has had a side, the hand takes it back only after the controller has been out of it for
 # handover_settle_ms (every switch makes SteamVR reload every app's bindings, so a flickering report must not flip it).
 handover_settle_ms = 500
@@ -101,14 +102,6 @@ streaming_hands = frame
 # so controllers that are on when you start streaming reach the PC even if your hands are tracked then.
 stream_start_ms = 5000
 
-# BFR compatibility (the Frame only; 0 = off, default). Babble Frame Runtime finds the PC from Steam Link's log, and
-# while a PC game streams Steam Link logs a line for our hands every frame, so the log rolls over and Babble loses
-# the PC. With 1, the hands step out of their roles on the Frame while streaming with the dashboard closed (games on
-# the PC still get them from the PC's driver); the dashboard gesture brings them back to open it. Cost: each
-# dashboard visit by hand gesture is a few role changes, and SteamVR breaks input after ~185 a session (about 40
-# visits; restart SteamVR to reset). Opening it with a controller button costs nothing. Alternative: give Babble
-# the PC's address by hand.
-bfr_compat = 0
 # PC only: also check controllers connected to the PC itself. Off by default: over Steam Link the PC's controllers
 # are Steam Link's copies, which freeze when you put the controller down and look "held" forever.
 pc_detect_controllers = false
@@ -137,10 +130,17 @@ aim_beta = 1.5
 # then make it carry on along the last step for up to interp_extrapolate_ms).
 interp_delay_ms = 0
 interp_extrapolate_ms = 20
-# interp_velocity: SteamVR is given the hand's velocity and carries it on to each displayed frame. interp_predict_ms:
-# carry it this much further ahead (less lag, but overshoots when you stop; try 10-30). Ignored while the tracker's
-# look-ahead is in use (the two together jitter).
-interp_velocity = 1
+# interp_velocity: SteamVR is given the hand's velocity and carries it on to each displayed frame (auto = on; or
+# 1 / 0).
+# interp_predict_ms: carry it this much further ahead (less lag, but overshoots when you stop; try 10-30). Ignored
+# while the tracker's look-ahead is in use (the two together jitter).
+interp_velocity = auto
+# Tuning it (read live): interp_angular_velocity = the turn rate's share (turning is what swings the fingertips most);
+# interp_velocity_window_ms = how much motion the velocity is measured over (5-200; longer is calmer but slower to
+# follow a sudden stop). auto: on the Frame turning on and 30 ms; on a PC, where SteamVR carries the hand much further
+# ahead over Steam Link and short-window velocity made it vibrate, turning off and 200 ms.
+interp_angular_velocity = auto
+interp_velocity_window_ms = auto
 interp_predict_ms = 0
 # With the tracker's look-ahead (umetrack_emm = 1 in handtracking.conf: Meta's motion model predicts the next camera
 # frame), blend towards that prediction instead of waiting for the real frame: about one camera interval (~30 ms)

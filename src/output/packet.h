@@ -16,7 +16,15 @@ struct HandFrame {
 
 wire::Packet make_packet(const HandFrame& left, const HandFrame& right, uint32_t sequence, int64_t timestamp_ns);
 
-// Validates magic/version/size. Returns false for anything else (wrong program, old version).
+// The packet as it goes on the network (wire::kCompactVersion): 930 bytes, one network packet. Joint positions are
+// sent relative to the palm in 0.02 mm steps (within 65 cm of it), rotations as 16-bit quaternions (~0.004 deg),
+// radii in 0.01 mm, pinch / grip / confidence in 1/255 steps; the palm, aim and timestamps exactly. Returns the
+// byte count written to `out` (kWireBytes).
+constexpr int kWireBytes = 930;
+int encode_packet(const wire::Packet& p, uint8_t* out);
+
+// Reads either form (compact, or the raw wire::Packet older senders send). Returns false for anything else (wrong
+// program, wrong version or size).
 bool read_packet(const void* data, int size, wire::Packet& out);
 
 // Unpack one wire hand back into our types.

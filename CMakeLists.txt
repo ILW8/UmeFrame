@@ -153,6 +153,12 @@ if(UNIX AND FHT_BUILD_STEAMVR_DRIVER)
   add_custom_command(TARGET fht_camtest POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${OPENVR_API_LIB}" "$<TARGET_FILE_DIR:fht_camtest>/libopenvr_api.so")
 
+  # fht_vrsetting: read / change one SteamVR setting while SteamVR runs.
+  add_executable(fht_vrsetting tools/fht_vrsetting.cpp)
+  target_include_directories(fht_vrsetting PRIVATE "${OPENVR_CLIENT_INCLUDE}")
+  target_link_libraries(fht_vrsetting PRIVATE "${OPENVR_API_LIB}")
+  set_target_properties(fht_vrsetting PROPERTIES BUILD_RPATH "\$ORIGIN" INSTALL_RPATH "\$ORIGIN")
+
   # fht_handview: debug skeleton view (an overlay app; Vulkan loaded at run time, headers fetched here).
   set(VK_HEADERS_DIR "${CMAKE_BINARY_DIR}/vulkan_headers")
   foreach(h vulkan_core.h vk_platform.h)
@@ -193,7 +199,7 @@ if(UNIX AND FHT_BUILD_STEAMVR_DRIVER)
     set(RMLUI_BACKENDS "${CMAKE_SOURCE_DIR}/third_party/rmlui_backends")
     add_executable(fht_settings tools/settings/main.cpp tools/settings/settings_ui.cpp tools/settings/conf_file.cpp
                    "${RMLUI_BACKENDS}/RmlUi_Renderer_GL3.cpp")
-    target_include_directories(fht_settings PRIVATE "${OPENVR_CLIENT_INCLUDE}" "${RMLUI_BACKENDS}" tools/settings
+    target_include_directories(fht_settings PRIVATE "${OPENVR_CLIENT_INCLUDE}" "${RMLUI_BACKENDS}" tools/settings src
                                third_party/stb)
     target_compile_definitions(fht_settings PRIVATE RMLUI_GL3_CUSTOM_LOADER=<gl_loader.h>)
     target_link_libraries(fht_settings PRIVATE RmlUi::RmlUi "${OPENVR_API_LIB}" "${FHT_EGL_LIB}" ${CMAKE_DL_LIBS})
@@ -236,6 +242,7 @@ if(UNIX AND NOT APPLE)
     add_library(fht_models STATIC
       src/backends/ort_session.cpp
       src/backends/split_net.cpp
+      src/backends/ncnn_net.cpp
       src/backends/mediapipe/mp_hands.cpp
       src/backends/mediapipe/meta_det.cpp
       src/backends/mediapipe/mediapipe_backend.cpp
@@ -258,6 +265,14 @@ if(UNIX AND NOT APPLE)
     target_compile_definitions(fht-trackerd PRIVATE FHT_WITH_ORT)
     set_target_properties(fht-trackerd PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}" INSTALL_RPATH "${ORT_LIB_DIR}")
     set_source_files_properties(src/backends/backend_factory.cpp PROPERTIES COMPILE_DEFINITIONS FHT_WITH_ORT)
+    # Model tests: MediaPipe's models in ncnn give what they give in ONNX Runtime (the release workflow runs it).
+    add_executable(fht_model_tests tests/test_models.cpp)
+    target_link_libraries(fht_model_tests PRIVATE fht_models)
+    target_compile_definitions(fht_model_tests PRIVATE FHT_MEDIAPIPE_DIR="${CMAKE_SOURCE_DIR}/third_party/mediapipe")
+    if(ncnn_FOUND)
+      target_compile_definitions(fht_model_tests PRIVATE FHT_WITH_NCNN)
+    endif()
+    set_target_properties(fht_model_tests PROPERTIES BUILD_RPATH "${ORT_LIB_DIR}")
     # Developer tools (private repo only; the public UmeFrame repo leaves them out)
     if(EXISTS "${CMAKE_SOURCE_DIR}/tools/fht_backend_offline.cpp")
       add_executable(fht_backend_offline tools/fht_backend_offline.cpp src/backends/backend_factory.cpp)

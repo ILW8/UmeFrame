@@ -53,7 +53,9 @@ jobs:
           grep -q "model backends: ncnn" cmake.log  # the tracker must have ncnn (umetrack_backbone = ncnn_int8)
           cmake --build build -j$(nproc)
       - name: Tests
-        run: ./build/fht_tests
+        run: |
+          ./build/fht_tests
+          ./build/fht_model_tests
       - name: Frame bundle
         run: |
           VERSION=${GITHUB_REF_NAME}

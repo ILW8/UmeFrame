@@ -6,12 +6,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
-#include <cstdlib>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <map>
 #include <vector>
 
+#include "common/active_model.h"
 #include "conf_file.h"
 
 namespace fht::settings {
@@ -21,7 +22,8 @@ namespace fs = std::filesystem;
 Paths Paths::defaults() {
     const char* home = std::getenv("HOME");
     std::string h = home ? home : ".";
-    return {h + "/.config/frame-hand-tracking", ""};  // models: where handtracking.conf says (models_dir)
+    return {h + "/.config/frame-hand-tracking", "",  // models: where handtracking.conf says (models_dir)
+            h + "/.config/openvr/config/cv/xrservice/XRServiceSettings.json"};
 }
 
 namespace {
@@ -74,13 +76,39 @@ struct Card {
 
 struct Chip {
     Rml::String text;
-    int kind = 0;  // 1 pink, 2 mint, 3 gray
+    int kind = 0;  // 1 pink, 2 mint, 3 gray, 4 green (good models running), 5 red (MediaPipe alone)
 };
 
 // The hand colors offered (hand_color in driver.txt; auto = the look's own).
 const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {"FF7EB6", "Pink"},
                                    {"F4F4F8", "White"},     {"FFB35C", "Amber"}, {"A78BFA", "Violet"},
                                    {"303132", "Gray"}};
+
+// Fast hands as XRService's settings file has it: "off", or the rate its camera mode gives ("45", "60", "90"; another
+// mode number: "mode N"). Only captureSessionSettings.trackingCameras is looked at; fast_hands.sh writes it.
+std::string read_fast_hands(const std::string& path) {
+    if (path.empty()) return "off";
+    FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return "off";
+    std::string j;
+    char buf[4096];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) j.append(buf, n);
+    std::fclose(f);
+    size_t at = j.find("\"trackingCameras\"");
+    if (at == std::string::npos) return "off";
+    size_t open = j.find('{', at), close = open == std::string::npos ? open : j.find('}', open);
+    if (close == std::string::npos) return "off";
+    std::string t = j.substr(open, close - open);
+    auto num = [&](const char* key) -> int {
+        size_t k = t.find(std::string("\"") + key + "\"");
+        if (k == std::string::npos) return -1;
+        size_t c = t.find(':', k);
+        return c == std::string::npos ? -1 : std::atoi(t.c_str() + c + 1);
+    };
+    if (num("streamingMode") != 0) return "off";
+    int m = num("slamFrameFPSMode");
+    return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
+}
 
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
 bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm"; }
@@ -95,7 +123,10 @@ struct Page::Impl {
     std::map<std::string, std::string> pending;  // restart settings waiting for Apply
     double next_poll = 0, next_status = 0;
     int running = -1;
+    std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
+    std::string fast;  // fast hands now (XRService's file): off | 45 | 60 | 90
+    fs::file_time_type xrs_mtime{};
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -112,6 +143,7 @@ struct Page::Impl {
         closable = static_cast<bool>(hooks.close);
         tracker.load();
         driver.load();
+        fast = read_fast_hands(paths.xrservice_settings);
     }
 
     ConfFile& file(File f) { return f == File::Tracker ? tracker : driver; }
@@ -211,6 +243,17 @@ struct Page::Impl {
                 if (e.off) e.hint = "Needs Meta's motion model (the installer's optional second firmware)";
                 e.pending = pending.count("umetrack_emm") != 0;
                 rows.push_back(e);
+                // Fast hands: XRService's cameras without the controllers' frames, 45 / 60 / 90 a second (switched by
+                // fast_hands.sh, which restarts XRService alone). Controllers don't track while it's on.
+                std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
+                Row f = choice("fast_hands", "Fast hands",
+                               fh == "off" ? "Smoother, quicker hands from more camera frames. Uses more battery"
+                                           : "Controllers don't track while this is on. Higher rates use more battery",
+                               fh, {{"off", "Off"}, {"45", "45 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                f.pending = pending.count("fast_hands") != 0;
+                if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
+                if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
+                rows.push_back(f);
             } else if (card.id == "hands") {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
                 Row look = choice("hand_model", "Hand model", "Shown while no game draws its own hands", lower(hm),
@@ -267,12 +310,6 @@ struct Page::Impl {
                                                     : "Hands work in the Frame's own windows; controllers must be on before you stream",
                                 sh == "controllers" ? "controllers" : "frame", {{"frame", "Hands"}, {"controllers", "Controllers"}});
                 rows.push_back(st);
-                // bfr_compat (driver.txt): hands step out of their roles while streaming with the dashboard closed,
-                // so Steam Link stops filling its log (Babble Frame Runtime reads it to find the PC).
-                rows.push_back(toggle("bfr_compat", "BFR compatibility",
-                                      "For Babble Frame Runtime. While streaming, opening the dashboard by hand is limited to "
-                                      "about 40 times a session (by controller: no limit)",
-                                      flag(File::Driver, "bfr_compat", false)));
                 // aim_hand_blend: 0.2 (default) = Meta's ray from the shoulder through the hand, 1 = along the hand.
                 std::string ab = value(File::Tracker, "aim_hand_blend", "0.2");
                 double abv = std::atof(ab.c_str());
@@ -286,9 +323,14 @@ struct Page::Impl {
         }
 
         apply_shown = !pending.empty();
-        apply_note = "Applying restarts hand tracking: your hands drop out for a second or two.";
+        apply_note = pending.count("fast_hands")
+                         ? "Applying restarts the headset's camera service: head tracking pauses for about 15 seconds."
+                         : "Applying restarts hand tracking: your hands drop out for a second or two.";
         chips.clear();
-        chips.push_back({enabled ? "Tracking on" : "Tracking off", enabled ? 2 : 1});
+        // Fast hands rides on the first chip (a chip of its own squeezed the title).
+        bool fast_on = fast == "45" || fast == "60" || fast == "90";
+        chips.push_back({enabled ? (fast_on ? "Tracking on, " + fast + " Hz" : std::string("Tracking on")) : "Tracking off",
+                         enabled ? 2 : 1});
         std::string b = backend_now();  // what's running (not a choice waiting for Apply)
         if (b == "auto") {  // as the tracker resolves it (resolve_backend)
             std::string m = lower(tracker.get("umetrack_model", ""));
@@ -296,7 +338,22 @@ struct Page::Impl {
               : have_umetrack() || !m.empty()                         ? "umetrack"
                                                                       : "mediapipe";
         }
-        chips.push_back({b == "meta" ? "Meta's models" : b == "umetrack" ? "UmeTrack" : b == "mediapipe" ? "MediaPipe" : b, 3});
+        // The model chip shows what the tracker really runs (after any fallback), green for Meta's or UmeTrack,
+        // red for MediaPipe alone (much weaker; usually means the other models are missing or didn't start).
+        auto name = [](const std::string& m) -> std::string {
+            return m == "meta" ? "Meta's models" : m == "umetrack" ? "UmeTrack" : m == "mediapipe" ? "MediaPipe only" : m;
+        };
+        if (running == 1 && !active.empty()) {
+            std::string t = "Active model: " + name(active);
+            // Fell back from the chosen models (they didn't start; the tracker log says why): short, so the chip fits.
+            auto rank = [](const std::string& m) { return m == "meta" ? 3 : m == "umetrack" ? 2 : m == "mediapipe" ? 1 : 0; };
+            if (rank(b) > rank(active)) t += " (fallback)";
+            chips.push_back({t, active == "meta" || active == "umetrack" ? 4 : active == "mediapipe" ? 5 : 3});
+        } else if (running == 1 && enabled) {
+            chips.push_back({"Active model: starting...", 3});
+        } else {
+            chips.push_back({"Chosen model: " + name(b), 3});  // nothing running: what will run
+        }
         if (running == 0) chips.push_back({"Tracker not running", 1});
         if (model) model.DirtyAllVariables();
         changed = true;
@@ -304,7 +361,7 @@ struct Page::Impl {
 
     File file_of(const std::string& key) const {
         static const char* const kDriver[] = {"hand_model", "hand_color", "hand_model_when", "debug_skeleton",
-                                              "streaming_hands", "bfr_compat"};
+                                              "streaming_hands"};
         for (const char* k : kDriver)
             if (key == k) return File::Driver;
         return File::Tracker;
@@ -338,8 +395,7 @@ struct Page::Impl {
             return;
         }
         static const std::map<std::string, bool> kDefaults = {
-            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true},
-            {"bfr_compat", false}};
+            {"umetrack_emm", false}, {"debug_skeleton", false}, {"dashboard_gesture", true}, {"passthrough_pinch", true}};
         auto it = kDefaults.find(key);
         if (it == kDefaults.end()) return;
         set(key, flag(file_of(key), key, it->second) ? "0" : "1");
@@ -348,9 +404,17 @@ struct Page::Impl {
     void on_choose(const std::string& key, const std::string& id) {
         for (const Card& card : cards)
             for (const Row& r : card.rows)
-                if (r.key == key)
+                if (r.key == key) {
+                    if (r.off) return;
                     for (const Opt& o : r.options)
                         if (o.id == id && o.off) return;
+                }
+        if (key == "fast_hands") {
+            if (id == fast) pending.erase("fast_hands");
+            else pending["fast_hands"] = id;
+            rebuild();
+            return;
+        }
         if (key == "backend") {
             // umetrack_model goes with it: Meta's need meta_int8, UmeTrack an UmeTrack variant (else the tracker reads
             // the older "umetrack + meta_int8" as Meta's), auto and MediaPipe the default.
@@ -379,11 +443,23 @@ struct Page::Impl {
         if (a == "close" && hooks.close) hooks.close();
         else if (a == "undo") { pending.clear(); rebuild(); }
         else if (a == "apply") {
+            std::string fh;
+            if (auto it = pending.find("fast_hands"); it != pending.end()) {
+                fh = it->second;
+                pending.erase(it);
+                // The tracker's cap follows the choice (it reads it live): the cameras may run faster than chosen.
+                tracker.set("fast_hands_max_rate", fh == "off" ? "0" : fh);
+            }
+            bool restart = !pending.empty();
             for (auto& kv : pending) tracker.set(kv.first, kv.second);
             pending.clear();
             save();
-            if (error.empty() && hooks.restart_tracker && !hooks.restart_tracker())
+            if (error.empty() && restart && hooks.restart_tracker && !hooks.restart_tracker())
                 error = "Saved, but couldn't restart the tracker (systemctl --user restart fht-trackerd)";
+            if (!fh.empty()) {
+                if (!hooks.fast_hands || !hooks.fast_hands(fh)) error = "Couldn't switch the cameras (fast_hands.sh missing?)";
+                else fast = fh;  // shown at once; the file follows within a second
+            }
             rebuild();
         } else if (a == "confirm_off") {
             confirm_shown = false;
@@ -496,12 +572,25 @@ bool Page::tick(double now) {
     if (now >= d->next_poll) {
         d->next_poll = now + 0.5;
         bool a = d->tracker.poll(), b = d->driver.poll();
+        std::error_code ec;
+        auto mt = d->paths.xrservice_settings.empty() ? fs::file_time_type{}
+                                                       : fs::last_write_time(d->paths.xrservice_settings, ec);
+        if (!ec && mt != d->xrs_mtime) {
+            d->xrs_mtime = mt;
+            std::string f = read_fast_hands(d->paths.xrservice_settings);
+            if (f != d->fast) { d->fast = f; b = true; }
+        }
         if (a || b) d->rebuild();
     }
     if (now >= d->next_status && d->hooks.tracker_running) {
         d->next_status = now + 3;
         int r = d->hooks.tracker_running();
-        if (r != d->running) { d->running = r; d->rebuild(); }
+        std::string a = r == 1 ? fht::read_active_model() : "";
+        if (r != d->running || a != d->active) {
+            d->running = r;
+            d->active = a;
+            d->rebuild();
+        }
     }
     bool c = d->changed;
     d->changed = false;
@@ -512,7 +601,12 @@ void Page::show(const std::string& what) {
     if (what.rfind("tab:", 0) == 0) d->tab = what.substr(4);
     else if (what == "confirm_off") d->confirm_shown = true;
     else if (what == "closable") d->closable = true;  // the Close button, as in the app
-    else if (what == "pending") { d->tab = "tracking"; d->pending["backend"] = "umetrack"; }
+    else if (what.rfind("fast:", 0) == 0) d->fast = what.substr(5);  // previews: as if fast hands ran at this rate
+    else if (what.rfind("active:", 0) == 0) {  // previews: as if the tracker ran these models
+        d->running = 1;
+        d->active = what.substr(7);
+        d->hooks.tracker_running = nullptr;
+    } else if (what == "pending") { d->tab = "tracking"; d->pending["backend"] = "umetrack"; }
     // Tests: what a click does. toggle:KEY, choose:KEY:ID, action:NAME
     else if (what.rfind("toggle:", 0) == 0) d->on_toggle(what.substr(7));
     else if (what.rfind("action:", 0) == 0) d->on_action(what.substr(7));

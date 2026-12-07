@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "backends/backend.h"
+#include "common/active_model.h"
 #include "common/config.h"
 #include "common/frame_calibration.h"
 #include "common/pacing.h"
@@ -142,9 +143,11 @@ struct Outputs {
         }
     }
     void send(const wire::Packet& p) {
+        uint8_t buf[kWireBytes];
+        int n = encode_packet(p, buf);  // compact: one network packet (the raw one was split in two)
         std::lock_guard<std::mutex> l(m);
-        if (local_on) local.send(&p, sizeof(p));
-        if (pc_on) pc.send(&p, sizeof(p));
+        if (local_on) local.send(buf, n);
+        if (pc_on) pc.send(buf, n);
     }
 };
 
@@ -188,6 +191,7 @@ int main(int argc, char** argv) {
     }
     if (!backend_note.empty()) log("tracking: %s (backend = %s)", backend_note.c_str(), backend_choice.c_str());
     std::unique_ptr<Backend> backend = make_backend(backend_name);
+    clear_active_model();  // the settings page shows "starting" until the models are running
     bool fell_back_from_meta = false;  // Meta's models didn't start: UmeTrack's are used instead
     if (!backend) {
         log("backend '%s' isn't built yet; using 'null' (frames flow, no hands). For test hands: "
@@ -446,6 +450,10 @@ int main(int argc, char** argv) {
                     names += " " + c.name + "(" + std::to_string(c.width) + "x" + std::to_string(c.height) +
                              (c.calibrated ? "" : ", uncalibrated") + ")";
                 log("backend %s started with cameras:%s", backend->name().c_str(), names.c_str());
+                {  // for the settings page's "Active model" (Meta's models run in the umetrack backend)
+                    std::string bn = backend->name(), m = bcfg.get_string("umetrack_model", "");
+                    write_active_model(bn == "umetrack" && m.rfind("meta", 0) == 0 ? "meta" : bn);
+                }
                 backend_ready = true;
                 rig_used = r;
                 std::string rm;
@@ -483,6 +491,7 @@ int main(int argc, char** argv) {
             {
                 uint8_t h = head_feed.controller_held();  // held, minus the hands to look for (controller resting)
                 in.paused = pause_held ? static_cast<uint8_t>(h & 3 & ~(h >> wire::kHeldLookShift)) : 0;
+                in.held = pause_held ? static_cast<uint8_t>(h & 3) : 0;
             }
             in.controller_valid = 0;
             for (int k = 0; k < 2; ++k)
@@ -729,6 +738,7 @@ int main(int argc, char** argv) {
         int last_gap = 0;
         Clock::time_point last_report{};
         int unreported = 0;  // swaps since the last report (at most one report per camera every 5 s)
+        bool steady = false;  // fast camera mode, as last logged
     };
     std::map<int, CamRecent> cam_recent;
     // The IR illuminator (XRService turns it on in the dark; we only read it). -1: can't read.
@@ -773,19 +783,34 @@ int main(int argc, char** argv) {
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_emm", "umetrack_threads", "umetrack_hand_scale",
                                  "umetrack_thumb_scale", "umetrack_emm_third_rate", "tracker_cpus", "umetrack_backbone",
-                                 "umetrack_backbone_check"};
-    constexpr int kRestartKeys = 10;
+                                 "umetrack_backbone_check", "mediapipe_engine", "mediapipe_model"};
+    constexpr int kRestartKeys = 12;
     std::string restart_vals[kRestartKeys];
     for (int i = 0; i < kRestartKeys; ++i) restart_vals[i] = cfg.get_string(restart_keys[i], "");
     bool was_connected = false;
 
     Clock::time_point first_frame{};
+    // fast_hands_max_rate: in fast camera mode (no dark frames), track at most this many sets a second (0 = every
+    // one). Saves battery when the cameras run faster than wanted. Read live.
+    int fast_cap = cfg.get_int("fast_hands_max_rate", 0);
+    int64_t last_emit_ts = 0;
+    uint64_t capped = 0;
     auto emit = [&](const FrameSet& s) {
         // Let every camera show up before the first set, so the backend starts with the whole rig. Disarmed: drop it.
-        if (!armed || Clock::now() - first_frame < std::chrono::milliseconds(500)) {
+        bool drop = !armed || Clock::now() - first_frame < std::chrono::milliseconds(500);
+        if (!drop && fast_cap > 0 && !s.members.empty() && classifier.steady(s.members.front().camera)) {
+            // A set counts towards the rate by its time; 2 ms early is fine (camera timing wobbles).
+            int64_t step = 1'000'000'000LL / fast_cap;
+            if (last_emit_ts && s.timestamp_ns > last_emit_ts && s.timestamp_ns - last_emit_ts < step - 2'000'000) {
+                drop = true;
+                ++capped;
+            }
+        }
+        if (drop) {
             for (auto& m : s.members) pending.erase(m.token);
             return;
         }
+        last_emit_ts = s.timestamp_ns;
         std::vector<ImagePtr> imgs;
         for (auto& m : s.members) {
             auto it = pending.find(m.token);
@@ -856,6 +881,20 @@ int main(int argc, char** argv) {
                                      k == FrameKind::Scene ? 'S' : k == FrameKind::Dark ? 'D' : '?'};
                     ++r.n;
                 }
+                {  // fast camera mode (no dark frames) starting or ending on this camera
+                    auto& r = cam_recent[cam];
+                    bool st = classifier.steady(cam);
+                    if (st != r.steady) {
+                        r.steady = st;
+                        double ms = r.n >= 2 ? (r.f[(r.n - 1) % 12].ts - r.f[(r.n - 2) % 12].ts) / 1e6 : 0;
+                        if (st)
+                            log("camera %s: no dark frames, evenly every %.1f ms (%.0f a second): fast camera mode, "
+                                "every frame is tracked", roles[cam].c_str(), ms, ms > 0 ? 1000 / ms : 0.0);
+                        else
+                            log("camera %s: dark frames are back (or the rhythm changed): sorting scene / dark frames "
+                                "again", roles[cam].c_str());
+                    }
+                }
                 if (classifier.swaps() != swaps_before) {
                     auto& r = cam_recent[cam];
                     ++r.unreported;
@@ -918,6 +957,11 @@ int main(int argc, char** argv) {
                         log("%s changed: it takes effect when the tracker restarts (systemctl --user restart fht-trackerd)",
                             restart_keys[i]);
                     }
+                if (int c = cfg.get_int("fast_hands_max_rate", 0); c != fast_cap) {
+                    fast_cap = c;
+                    if (c > 0) log("fast_hands_max_rate: in fast camera mode, at most %d sets a second are tracked", c);
+                    else log("fast_hands_max_rate: off (every set is tracked in fast camera mode)");
+                }
                 bool a = cfg.get_bool("enabled", true);
                 if (a != armed) log(a ? "armed (enabled = 1): tracking hands" : "disarmed (enabled = 0): no hands until enabled = 1");
                 armed = a;
@@ -983,12 +1027,12 @@ int main(int argc, char** argv) {
         if (now - last_stats > std::chrono::seconds(10)) {
             {
                 std::string line;
-                char b[160];
+                char b[224];
                 for (auto& [c, cc] : cam_counts) {
                     auto avg = [&](int k) { return cc.n[k] ? cc.bright[k] / cc.n[k] : 0.0; };
-                    std::snprintf(b, sizeof(b), "%s%s %d scene / %d dark / %d unsorted (brightness %.0f / %.0f)%s",
+                    std::snprintf(b, sizeof(b), "%s%s%s %d scene / %d dark / %d unsorted (brightness %.0f / %.0f)%s",
                                   line.empty() ? "" : " | ", c < static_cast<int>(roles.size()) ? roles[c].c_str() : "?",
-                                  cc.n[0], cc.n[1], cc.n[2], avg(0), avg(1),
+                                  classifier.steady(c) ? " (fast mode)" : "", cc.n[0], cc.n[1], cc.n[2], avg(0), avg(1),
                                   cc.seq_gaps ? (", frame-number gaps " + std::to_string(cc.seq_gaps) + " (" +
                                                  std::to_string(cc.seq_odd) + " odd)").c_str() : "");
                     line += b;
@@ -1010,10 +1054,13 @@ int main(int argc, char** argv) {
                 levels = box.last_levels;
             }
             log("%.0f frames/s in (%.0f scene, %.0f dark), %.1f sets/s tracked, backend %.1f ms avg / %.1f max, "
-                "%llu sets skipped (busy), sets full/partial %llu/%llu, %zu image buffers",
+                "%llu sets skipped (busy)%s, sets full/partial %llu/%llu, %zu image buffers",
                 frames / secs, scene / secs, dark / secs, n / secs, n ? tot / 1000.0 / n : 0.0, mx / 1000.0,
-                static_cast<unsigned long long>(replaced), static_cast<unsigned long long>(builder.full_sets()),
+                static_cast<unsigned long long>(replaced),
+                capped ? (", " + std::to_string(capped) + " left out (fast_hands_max_rate " + std::to_string(fast_cap) + ")").c_str() : "",
+                static_cast<unsigned long long>(builder.full_sets()),
                 static_cast<unsigned long long>(builder.partial_sets()), pool.size());
+            capped = 0;
             {
                 static uint64_t last_full = 0, last_partial = 0;
                 uint64_t df = builder.full_sets() - last_full, dp = builder.partial_sets() - last_partial;
@@ -1071,6 +1118,7 @@ int main(int argc, char** argv) {
 
     box.cv.notify_all();
     worker.join();
+    clear_active_model();
     log("stopped");
     return 0;
 }

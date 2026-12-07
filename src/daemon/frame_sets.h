@@ -8,6 +8,9 @@
 // level it is nearer. There is no rhythm to learn, so a camera that restarts or swaps which beat holds the normal
 // exposure costs no frames. Only when the two kinds haven't been told apart for a second (lights off) does timing
 // decide: a frame >= 12 ms after the previous one is a scene frame (scene -> next ~8.3 ms, dark -> next ~21.7 ms).
+// Fast camera mode (XRService's SLAM-only streaming, no controller frames): frames come evenly spaced (45 or 90 a
+// second) at one brightness. Once a camera's gaps have been even for a while with no brightness contrast, every
+// frame is a scene frame ("steady"); the first clear contrast call ends that at once.
 // All cameras expose together, so a set is every camera's scene frame within a few ms of each other.
 #pragma once
 #include <cstdint>
@@ -29,10 +32,19 @@ public:
     int swaps() const { return swaps_; }
     // Forget every camera (sorted afresh from the next frames).
     void reset() { cams_.clear(); }
+    // The camera sends evenly spaced frames with no dark ones (fast camera mode): every frame is a scene frame.
+    bool steady(int camera) const {
+        auto it = cams_.find(camera);
+        return it != cams_.end() && it->second.steady;
+    }
     static constexpr int64_t kSceneGapNs = 12'000'000;
     static constexpr float kContrast = 3.0f;     // this many times brighter / darker than the previous frame...
     static constexpr float kMinStep = 8.0f;      // ...and at least this much (on 0-255), for a clear call
     static constexpr int64_t kLevelsNs = 1'000'000'000;  // the kinds' levels are trusted this long after a clear call
+    static constexpr int64_t kEvenNs = 2'500'000;     // two gaps this close count as an even rhythm (pairs differ ~13 ms)
+    static constexpr int64_t kEvenMaxGapNs = 40'000'000;
+    static constexpr int kSteadyRun = 12;             // even gaps in a row, with no contrast call meanwhile, for steady
+    static constexpr int kUnsteadyRun = 4;            // uneven gaps in a row that end it
 
 private:
     struct State {
@@ -42,6 +54,10 @@ private:
         float scene_level = -1, dark_level = -1;  // recent brightness of each kind
         int64_t clear_ts = 0;                     // last clear (contrast) call
         int slot = -1;                            // where scene frames sit: 0 after the long gap, 1 after the short
+        int64_t prev_gap = 0;                     // the gap before the previous frame
+        int even_run = 0;                         // even gaps in a row since the last contrast call
+        int uneven_run = 0;                       // uneven gaps in a row
+        bool steady = false;                      // fast camera mode: every frame is a scene frame
     };
     std::map<int, State> cams_;
     int swaps_ = 0;

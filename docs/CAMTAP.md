@@ -19,6 +19,10 @@ patching XRService's code.
 - No daemon listening: it tries to connect at most once a second and otherwise does nothing.
 - It doesn't depend on XRService's version: it hooks the Linux camera interface, not Valve's code.
 - When loaded into XRService it writes `/run/user/<uid>/fht-camtap.loaded` (XRService's pid).
+- Before passing on a buffer XRService queued as a dma-buf, it checks the fd still is one (readlink of
+  `/proc/self/fd`, and its size): if XRService closed it after queueing, the number may name another file by the
+  time the frame comes back. A refused buffer isn't sent (that camera's frames stop rather than show the wrong
+  memory), and the first refusal is added to the marker file as a second line.
 
 Prior art for touching XRService at all: controller-utils (ptrace + fixed-address patches). camtap is deliberately
 lighter: no code patching, no addresses.

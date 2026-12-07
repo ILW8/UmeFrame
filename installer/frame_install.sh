@@ -16,7 +16,10 @@
 #       (docs/meta_runtime/tools/fetch_and_build.py), unpacked into models/umetrack. --umetrack-models: UmeTrack's
 #       models built on the PC by the release installer (tools/umetrack/build_umetrack.py), unpacked there too, so
 #       the tracker can fall back to them if Meta's don't start.
-#   frame_install.sh uninstall [--restart-steamvr]
+#   frame_install.sh uninstall [--restart-steamvr] [--purge]
+#       --purge also deletes the settings (~/.config/frame-hand-tracking: driver.txt, handtracking.conf, your hand
+#       model files), the installer's copy folder (~/.cache/fht-install) and the installer's SSH key from
+#       ~/.ssh/authorized_keys (the line ending in "frame-hand-tracking").
 #   frame_install.sh camtap-on  [--restart-steamvr]   (opt-in camera-buffer tap in XRService, see docs/CAMTAP.md)
 #   frame_install.sh camtap-off [--restart-steamvr]
 #   frame_install.sh tracker-on    (start fht-trackerd now and at login; needs camtap-on)
@@ -195,6 +198,7 @@ install|install-prebuilt)
     if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
         mkdir -p "$MODELS_DIR/mediapipe"
         cp "$SRC"/third_party/mediapipe/*.onnx "$SRC/third_party/mediapipe/LICENSE" "$MODELS_DIR/mediapipe/"
+        cp "$SRC"/third_party/mediapipe/*.ncnn.param "$SRC"/third_party/mediapipe/*.ncnn.bin "$MODELS_DIR/mediapipe/" 2>/dev/null || true
     fi
     if ls "$SRC"/third_party/umetrack/*.onnx >/dev/null 2>&1; then  # UmeTrack (Meta, CC BY-NC 4.0)
         mkdir -p "$MODELS_DIR/umetrack"
@@ -258,11 +262,19 @@ install|install-prebuilt)
             say "Couldn't make $(basename "$b")_int8: the tracker will run that network whole in ONNX Runtime"
         fi
     done
+    # Meta's models installed before ncnn came in (2026-12-06) have no split backbone, and an update that doesn't send
+    # them again (the source installer without -Models, the release installer's "Keep") never makes one: they then run
+    # whole in ONNX Runtime, about 3x slower to find hands. The PC installers offer to fix it; say so here too, for any
+    # other way in. (UmeTrack's are split by the release installer every time.)
+    if ls "$MODELS_DIR"/umetrack/fwdpe_*.onnx >/dev/null 2>&1 && [ ! -f "$MODELS_DIR/umetrack/fwdpe_backbone.table" ]; then
+        say "Note: Meta's models here have no ncnn copy, so they run the slower way (ONNX Runtime alone). Install again"
+        say "      with them to add it (release installer: pick Meta's models; source installer: -Models meta)."
+    fi
 
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"
     cp "$BUILD/fht_fakehand" "$BUILD/fht_calib_show" "$ROOT/bin/"
-    for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check; do
+    for t in fht_mediapipe_offline fht_backend_offline fht_umetrack_bench fht_umetrack_check fht_vrsetting; do
         [ -f "$BUILD/$t" ] && cp "$BUILD/$t" "$ROOT/bin/"
     done
     if [ -f "$BUILD/fht_camtest" ]; then
@@ -319,14 +331,40 @@ DESKTOP
         say "Settings page: UmeFrame in your apps (or run $ROOT/bin/fht_settings); it opens in the SteamVR dashboard"
     fi
     if [ -f "$SRC/tools/frame_cams.sh" ]; then
-        install -m 755 "$SRC/tools/frame_cams.sh" "$ROOT/bin/frame_cams.sh"
-        install -m 755 "$SRC/tools/frame_cam4_test.sh" "$ROOT/bin/frame_cam4_test.sh"
-        install -m 755 "$SRC/tools/frame_calib_probe.sh" "$ROOT/bin/frame_calib_probe.sh"
+        for t in frame_cams.sh fast_hands.sh frame_cam4_test.sh frame_calib_probe.sh; do
+            [ -f "$SRC/tools/$t" ] && install -m 755 "$SRC/tools/$t" "$ROOT/bin/$t"
+        done
     fi
 
     mkdir -p "$CONF"
     [ -f "$CONF/driver.txt" ] || cp "$SRC/drivers/steamvr/driver.example.txt" "$CONF/driver.txt"
+    # Old defaults copied from an earlier example: brought up to date when still at exactly that value.
+    # update_default <key> <old> <new> <why>
+    update_default() {
+        local re="^([[:space:]]*$1[[:space:]]*=[[:space:]]*)$2[[:space:]]*\$"
+        if grep -qE "$re" "$CONF/driver.txt"; then
+            sed -i -E "s/$re/\\1$3/" "$CONF/driver.txt"
+            say "driver.txt: $1 $2 -> $3 (the old default; $4)"
+        fi
+    }
+    # 2026-12-06: with 4000, a controller held still in a game flipped to the hand.
+    update_default controller_rest_no_hand_ms 4000 0 "a controller held still now stays held"
+    # 2026-12-06: resting no longer releases a controller by itself, so the look for the hand can start sooner.
+    update_default controller_rest_ms 750 400 "hands take over sooner after a controller is put down"
     [ -f "$CONF/handtracking.conf" ] || cp "$SRC/config/handtracking.example.conf" "$CONF/handtracking.conf"
+    # idle_search_ms = 200 (an older example's value) overrode the tracker's own choice (100 ms with ncnn, 200
+    # without, 2026-12-06): commented out, so the tracker picks.
+    re_idle='^([[:space:]]*)(idle_search_ms[[:space:]]*=[[:space:]]*200[[:space:]]*)$'
+    if grep -qE "$re_idle" "$CONF/handtracking.conf"; then
+        sed -i -E "s/$re_idle/\\1# \\2  (old default; the tracker now picks 100 ms with ncnn, 200 without)/" "$CONF/handtracking.conf"
+        say "handtracking.conf: idle_search_ms = 200 (the old default) commented out; the tracker picks 100 or 200 ms"
+    fi
+    # bfr_compat: removed 2026-12-07 (fixed upstream in Steam Link and Babble Frame Runtime): commented out.
+    re_bfr='^([[:space:]]*)(bfr_compat[[:space:]]*=.*)$'
+    if [ -f "$CONF/driver.txt" ] && grep -qE "$re_bfr" "$CONF/driver.txt"; then
+        sed -i -E "s/$re_bfr/\\1# \\2  (removed: fixed in Steam Link and Babble Frame Runtime)/" "$CONF/driver.txt"
+        say "driver.txt: bfr_compat commented out (no longer needed: fixed upstream)"
+    fi
     say "Config: $CONF (existing files kept)"
     if [ -n "$hand_glb" ]; then  # the user's own model (e.g. from their copy of The Lab): stays on this headset
         mkdir -p "$CONF/hands"
@@ -412,10 +450,26 @@ uninstall)
     rm -f "$HOME/.config/systemd/user/fht-trackerd.service" "$HOME/.config/systemd/user/fht-settings.service" \
           "$HOME/.local/share/applications/fht-settings.desktop"
     camtap_off
+    # Fast hands: put XRService's cameras back to normal (only our two keys; applies when SteamVR next starts it).
+    [ -x "$ROOT/bin/fast_hands.sh" ] && "$ROOT/bin/fast_hands.sh" off --no-restart >/dev/null 2>&1 || true
     register removedriver || true
     rm -rf "$ROOT"
-    say "Removed $ROOT (config in $CONF kept)"
-    [ "${2:-}" = "--restart-steamvr" ] && restart_steamvr || true
+    purge=0; rs=0
+    for a in "${@:2}"; do
+        case "$a" in --purge) purge=1 ;; --restart-steamvr) rs=1 ;; esac
+    done
+    if [ $purge = 1 ]; then
+        rm -rf "$CONF" "$HOME/.cache/fht-install"  # (this script may run from there: bash keeps it open)
+        if [ -f "$HOME/.ssh/authorized_keys" ] && grep -q ' frame-hand-tracking$' "$HOME/.ssh/authorized_keys"; then
+            grep -v ' frame-hand-tracking$' "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.fht" || true
+            chmod 600 "$HOME/.ssh/authorized_keys.fht" && mv "$HOME/.ssh/authorized_keys.fht" "$HOME/.ssh/authorized_keys"
+            say "Removed the installer's SSH key from ~/.ssh/authorized_keys"
+        fi
+        say "Removed $ROOT and the settings in $CONF"
+    else
+        say "Removed $ROOT (settings in $CONF kept)"
+    fi
+    [ $rs = 1 ] && restart_steamvr || true
     ;;
 *)
     die "usage: $0 install <source.tar.gz> | install-prebuilt <fht-frame.tar.gz>  [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] | uninstall | camtap-on | camtap-off | tracker-on | tracker-off | clock-off   [--restart-steamvr]"

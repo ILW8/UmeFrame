@@ -10,17 +10,23 @@
 Started by install.bat / install.sh (which run it with the bundled uv), or directly with Python 3.8+:
 
   install.bat                                     asks everything
-  install.sh --target steamos@192.168.1.50 --models meta --firmware https://<your firmware archive>
+  install.sh --target steamos@192.168.1.50 --models meta --firmware https://<your firmware archive>/
   install.sh --target steamos@frame.local --yes   UmeTrack's models, no questions
   install.sh --pc-only                            just this PC's SteamVR driver
   install.sh --target steamos@frame.local --uninstall
+  uninstall.bat / uninstall.sh                    the same as --uninstall (asks where, and whether to keep settings)
 
 Options (anything not given is asked, unless --yes):
   --target USER@HOST     the Frame's SSH address (default: the last one used, else steamos@frame.local)
   --models M             umetrack (default), meta (Meta's, built here from firmware; UmeTrack comes too, as the
                          fallback), mediapipe (MediaPipe alone), or keep (leave the Frame's setting as it is).
                          UmeTrack's models are installed whichever you pick.
-  --firmware X           for meta: your firmware archive's URL, or Quest 3 OTA zips (paths or URLs; repeat it)
+  --firmware URL         for meta: the BASE URL of your firmware archive (its main address), not a
+                         link to one firmware file. The builds needed are picked from it and only
+                         the parts needed are fetched, the motion model's build included.
+  --firmware-zip Z       for meta, instead of --firmware (advanced): Quest 3 OTA zips you already have (paths or
+                         direct URLs; repeat it). Needs build 53145330025800520, and 51943020052200520 too for
+                         the motion model: with only the first, Meta's models work without the motion model.
   --rebuild              build the models again even if an earlier build is there
   --camtap / --no-camtap turn the Frame's camera tap on (default) / leave it as it is
   --lab-hands L          The Lab's robot hands as the hand model: lite, full, or no (default: no)
@@ -28,7 +34,11 @@ Options (anything not given is asked, unless --yes):
   --frame-only           only the Frame
   --no-ssh-key           don't offer to set up an SSH key
   --no-restart           don't restart SteamVR on the Frame afterwards
-  --uninstall            remove UmeFrame (the Frame and this PC; settings files are kept)
+  --uninstall            remove UmeFrame: the Frame's tracker, camera tap and SteamVR driver, and this PC's
+                         SteamVR driver (with --pc-only / --frame-only just one side). Settings files are kept
+                         unless --purge
+  --purge                with --uninstall: also delete the settings (driver.txt, handtracking.conf, your hand
+                         model files), this installer's models, builds and downloads, and its SSH key
   --yes                  don't ask; use the defaults for anything not given
 
 Meta's models hold Meta's weights: they're built and kept on this PC (see DATA below) and copied only to your Frame.
@@ -182,6 +192,17 @@ def run_on_frame(target, command):
 
 
 # ------------------------------------------------------------------ Meta's models
+def frame_meta_state(target):
+    """Meta's models on the Frame: 'ncnn' (split for ncnn), 'onnx' (installed before ncnn: the slower way), 'none'."""
+    ssh, _ = ssh_tools()
+    d = '~/.local/share/frame-hand-tracking/models/umetrack'
+    probe = (f'if ls {d}/fwdpe_*.onnx >/dev/null 2>&1; then '
+             f'[ -f {d}/fwdpe_backbone.table ] && echo ncnn || echo onnx; else echo none; fi')
+    r = subprocess.run([ssh, *ssh_opts(), target, probe], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    out = (r.stdout or '').strip().splitlines()
+    return out[-1] if r.returncode == 0 and out and out[-1] in ('ncnn', 'onnx', 'none') else 'unknown'
+
+
 def have_meta_build():
     return os.path.isfile(os.path.join(META_STAGE, 'fwdpe_1view_int8.onnx'))
 
@@ -208,19 +229,32 @@ def build_python():
     return py
 
 
+EMM_BUILD, MAIN_BUILD = '51943020052200520', '53145330025800520'
+
+
+def is_single_file(f):
+    """A firmware zip (a path, or a URL to one file) rather than an archive's base URL."""
+    return not f.startswith(('http://', 'https://')) or f.lower().split('?')[0].endswith('.zip')
+
+
 def build_meta(firmware, ask):
     py = build_python()
     args = []
     archive = None
     for f in firmware:
-        if f.startswith(('http://', 'https://')) and not f.lower().split('?')[0].endswith('.zip'):
+        if f.startswith('zip:'):  # --firmware-zip
+            z = f[4:]
+            if z.startswith(('http://', 'https://')): args += ['--zip', z]
+            else:
+                if not os.path.isfile(z): fail(f'Firmware zip not found: {z}')
+                args += ['--zip', os.path.abspath(z)]
+        else:
             if archive: fail(f'Only one archive URL at a time (got {archive} and {f})')
             archive = f; args += ['--archive', f]
-        elif f.startswith(('http://', 'https://')):
-            args += ['--zip', f]
-        else:
-            if not os.path.isfile(f): fail(f'Firmware zip not found: {f}')
-            args += ['--zip', os.path.abspath(f)]
+    zips = [f[4:] for f in firmware if f.startswith('zip:')]
+    if zips and len(zips) < 2:
+        say(f'Note: one zip only: unless it\'s build {EMM_BUILD}, Meta\'s models come without the motion model (EMM). '
+            'Your firmware archive\'s base URL (--firmware) fetches both builds by itself.')
     if os.path.isdir(META_STAGE): shutil.rmtree(META_STAGE)
     say('Building Meta\'s models from your firmware (a few minutes)')
     r = subprocess.run([py, os.path.join(TOOLS, 'fetch_and_build.py'), *args, '--out', META_WORK, '--stage', META_STAGE],
@@ -276,15 +310,16 @@ def pack_umetrack():
 
 def ask_firmware(ask):
     say('Meta\'s models are built from Quest 3 firmware you provide (nothing of Meta\'s comes with this release).')
-    say('Give your firmware archive\'s URL (the right builds are picked and only the parts needed are fetched),')
-    say('or a Quest 3 OTA zip: build 53145330025800520 (a path or a direct URL).')
-    ans = ask.text('Archive URL or zip')
-    if not ans: fail('No firmware given')
-    fw = [ans]
-    if not ans.startswith(('http://', 'https://')) or ans.lower().split('?')[0].endswith('.zip'):
-        emm = ask.text('Optional, for the motion model: Quest 3 build 51943020052200520 zip (path or URL; Enter to skip)')
-        if emm: fw.append(emm)
-    return fw
+    say('Give the BASE URL of your firmware archive (its main address), not a link to one firmware file. The')
+    say('installer picks the two builds it needs by itself (one of them is the motion model\'s) and fetches only the')
+    say('parts it needs.')
+    for _ in range(3):
+        ans = ask.text('Firmware archive base URL').strip().strip('"')
+        if not ans: fail('No firmware archive given')
+        if not is_single_file(ans): return [ans]
+        say('That looks like a single firmware file. Give the archive\'s base URL instead (its main address): one file')
+        say('leaves out the motion model. (Zips you already have: --firmware-zip, see README.txt.)')
+    fail('No firmware archive base URL given')
 
 
 def pack_meta():
@@ -477,6 +512,33 @@ def linux_firewall_hint():
     return None
 
 
+# Settings files keep what the example said when they were made; these old defaults are brought up to date when a
+# file still has exactly that value (a changed value is the user's choice and is left alone).
+OLD_DEFAULTS = [
+    # 2026-12-06: with 4000, a controller held still in a game flipped to the hand.
+    ('controller_rest_no_hand_ms', '4000', '0'),
+    # 2026-12-07: on the PC SteamVR's velocity carry-on made hands vibrate over Steam Link; auto = on, with turning
+    # off and a 200 ms window on a PC.
+    ('interp_velocity', '1', 'auto'),
+]
+
+
+def update_old_defaults(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except OSError:
+        return
+    new = text
+    for key, old, value in OLD_DEFAULTS:
+        new, n = re.subn(r'(?m)^(\s*' + re.escape(key) + r'\s*=\s*)' + re.escape(old) + r'\s*$', r'\g<1>' + value, new)
+        if n:
+            say(f'{os.path.basename(path)}: {key} {old} -> {value} (the old default)')
+    if new != text:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(new)
+
+
 def install_pc(ask, report):
     """Copies and registers this PC's driver; True when done."""
     if not os.path.isfile(os.path.join(PC_SRC, 'driver.vrdrivermanifest')):
@@ -520,6 +582,7 @@ def install_pc(ask, report):
 
     if os.path.isfile(PC_CONF):
         say(f'Settings: {PC_CONF} (kept)')
+        update_old_defaults(PC_CONF)
     elif os.path.isfile(PC_EXAMPLE):
         os.makedirs(os.path.dirname(PC_CONF), exist_ok=True)
         shutil.copy(PC_EXAMPLE, PC_CONF)
@@ -534,17 +597,42 @@ def install_pc(ask, report):
     return True
 
 
-def uninstall_pc(ask, report):
+def uninstall_pc(ask, report, purge=False):
     vp = read_vrpaths()
     if vp and any(same_path(d, PC_DRIVER) for d in vp.get('external_drivers') or []):
         register_driver(vp, PC_DRIVER, add=False)
+    folder = os.path.dirname(PC_DRIVER)
     try:
-        shutil.rmtree(os.path.dirname(PC_DRIVER))
-        report.append(f'This PC: driver removed (settings in {PC_CONF} kept)')
+        shutil.rmtree(folder)
+        report.append('This PC: driver removed from SteamVR' + ('' if purge else f' (settings in {PC_CONF} kept)'))
     except FileNotFoundError:
         report.append('This PC: no driver was installed')
     except OSError:
-        report.append(f'This PC: driver unregistered; close SteamVR and delete {os.path.dirname(PC_DRIVER)}')
+        report.append(f'This PC: driver unregistered from SteamVR; close SteamVR and delete {folder}')
+    if not purge: return
+    # Settings (driver.txt), then this installer's own folder (models built here, Python, The Lab's hands, the
+    # remembered Frame address) and its SSH key. The folders are only deleted if they hold nothing but ours.
+    gone = []
+    try:
+        os.remove(PC_CONF); gone.append(PC_CONF)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        report.append(f'This PC: couldn\'t delete {PC_CONF}')
+    for d in (os.path.dirname(folder), os.path.dirname(PC_CONF)):  # FrameHandTracking (Windows); the config folder
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass  # missing, or holds something that isn't ours: left alone
+    if os.path.isdir(DATA):
+        shutil.rmtree(DATA, ignore_errors=True)
+        gone.append(DATA) if not os.path.isdir(DATA) else report.append(f'This PC: couldn\'t fully delete {DATA}')
+    for k in (FRAME_KEY, FRAME_KEY + '.pub'):
+        try:
+            os.remove(k); gone.append(k)
+        except OSError:
+            pass
+    report.append('This PC: deleted ' + (', '.join(gone) if gone else 'nothing else (no settings or downloads found)'))
 
 
 # ------------------------------------------------------------------ The Lab's hands (from the user's own copy)
@@ -601,6 +689,36 @@ def lab_hands(kind, lab):
     return name, out
 
 
+# ------------------------------------------------------------------ uninstall
+def uninstall(a, ask, report):
+    where = 'pc' if a.pc_only else 'frame' if a.frame_only else ask.choice(
+        'Remove UmeFrame from where?',
+        [('both', 'The Frame and this PC'), ('frame', 'Only the Frame'), ('pc', 'Only this PC\'s SteamVR driver')],
+        'both')
+    purge = a.purge or ask.yes('Also delete your settings (driver.txt, handtracking.conf, your hand model files) and '
+                               'the models, builds and SSH key this installer made? No keeps them for a reinstall',
+                               default=False)
+    what = {'both': 'the Frame and this PC', 'frame': 'the Frame', 'pc': 'this PC'}[where]
+    if not ask.yes(f'Remove UmeFrame from {what}' + (', settings included' if purge else ' (settings are kept)') + '?'):
+        say('Nothing removed.'); return
+    code = 0
+    if where in ('both', 'frame'):
+        st = load_state()
+        target = a.target or ask.text('Steam Frame address (user@host, or just the IP)', st.get('target', 'steamos@frame.local'))
+        if '@' not in target: target = 'steamos@' + target
+        check_frame(target)
+        copy_to_frame(target, [FRAME_SCRIPT])
+        flags = ('' if a.no_restart else ' --restart-steamvr') + (' --purge' if purge else '')
+        code = run_on_frame(target, f'bash {REMOTE_DIR}/frame_install.sh uninstall{flags}')
+        report.append(('Frame: removed' + (', settings included' if purge else ' (settings kept)')) if code == 0
+                      else f'Frame: uninstall failed (exit {code}; see above)')
+    if where in ('both', 'pc'):
+        uninstall_pc(ask, report, purge and code == 0)  # the SSH key goes only once the Frame's side is done
+        if steamvr_running():
+            report.append('This PC: SteamVR is running: restart it so it stops looking for the driver')
+    finish(report, code)
+
+
 # ------------------------------------------------------------------ main
 def main():
     ap = argparse.ArgumentParser(description='UmeFrame installer', formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -608,6 +726,7 @@ def main():
     ap.add_argument('--target')
     ap.add_argument('--models', choices=['mediapipe', 'meta', 'umetrack', 'keep'])
     ap.add_argument('--firmware', action='append', default=[])
+    ap.add_argument('--firmware-zip', action='append', default=[])
     ap.add_argument('--rebuild', action='store_true')
     ap.add_argument('--camtap', dest='camtap', action='store_true', default=None)
     ap.add_argument('--no-camtap', dest='camtap', action='store_false')
@@ -617,6 +736,7 @@ def main():
     ap.add_argument('--no-ssh-key', action='store_true')
     ap.add_argument('--no-restart', action='store_true')
     ap.add_argument('--uninstall', action='store_true')
+    ap.add_argument('--purge', action='store_true')
     ap.add_argument('--yes', action='store_true')
     a = ap.parse_args()
     rebuild_ume = a.rebuild  # (a.rebuild can be turned on below for Meta's models alone)
@@ -630,7 +750,7 @@ def main():
     if a.uninstall: action = 'uninstall'
     elif a.pc_only: action = 'pc'
     elif a.frame_only: action = 'frame'
-    elif a.target or a.models or a.firmware or a.yes: action = 'install'
+    elif a.target or a.models or a.firmware or a.firmware_zip or a.yes: action = 'install'
     else:
         action = ask.choice('What do you want to do?',
                             [('install', 'Install or update everything (the Frame and this PC)'),
@@ -641,6 +761,9 @@ def main():
 
     if action == 'pc':
         finish(report, 0 if install_pc(ask, report) else 1); return
+
+    if action == 'uninstall':
+        uninstall(a, ask, report); return
 
     st = load_state()
     target = a.target or ask.text('Steam Frame address (user@host, or just the IP)', st.get('target', 'steamos@frame.local'))
@@ -654,15 +777,6 @@ def main():
             if check_frame(target) == 'key': say('SSH key works: no more passwords')
             else: why_no_key(target)
 
-    if action == 'uninstall':
-        if not ask.yes(f'Remove UmeFrame from {target}' + (' and this PC' if do_pc else '') +
-                       '? (settings files are kept)'): return
-        copy_to_frame(target, [FRAME_SCRIPT])
-        code = run_on_frame(target, f'bash {REMOTE_DIR}/frame_install.sh uninstall {restart}')
-        report.append('Frame: removed' if code == 0 else f'Frame: uninstall failed (exit {code}; see above)')
-        if ask.yes('Also remove the SteamVR driver from this PC?'): uninstall_pc(ask, report)
-        finish(report, code); return
-
     # ---- questions first, so the rest can run on its own
     models = a.models or ask.choice(
         'Which hand tracking models?',
@@ -670,14 +784,20 @@ def main():
          ('meta', 'Meta\'s Quest 3 models (built here from Quest firmware you provide; best tracking, microgestures). '
                   'UmeTrack comes too, as the fallback'),
          ('keep', 'Keep what the Frame uses now (UmeTrack\'s models are still installed or updated)')],
-        'meta' if a.firmware else 'umetrack')
-    firmware = [p.strip() for f in a.firmware for p in f.split(',') if p.strip()]
+        'meta' if a.firmware or a.firmware_zip else 'umetrack')
+    firmware = [p.strip().strip('"') for f in a.firmware for p in f.split(',') if p.strip()]
+    for f in firmware:
+        if is_single_file(f):
+            fail(f'--firmware takes your firmware archive\'s BASE URL (its main address), not one firmware '
+                 f'file ({f}). Zips you already have: --firmware-zip (Meta\'s models then need build {EMM_BUILD} too for '
+                 'the motion model).')
+    firmware += ['zip:' + p.strip().strip('"') for f in a.firmware_zip for p in f.split(',') if p.strip()]
     if models == 'meta':
         if not firmware and not a.rebuild and have_meta_build() and ask.enabled:
             a.rebuild = not ask.yes('Use Meta\'s models built on an earlier run? (No = build them again from firmware)')
         if (a.rebuild or not have_meta_build()) and not firmware:
             firmware = ask_firmware(ask) if ask.enabled else []
-            if not firmware: fail('--models meta needs --firmware <archive URL or zip> the first time')
+            if not firmware: fail('--models meta needs --firmware <your firmware archive\'s base URL> the first time')
 
     camtap = a.camtap
     if camtap is None:
@@ -715,6 +835,22 @@ def main():
     else:
         report.append('UmeTrack: building its models failed (see above), so the Frame has no UmeTrack fallback; run '
                       'this again to retry')
+    if models == 'keep':
+        # Keeping the models, but Meta's on the Frame may predate ncnn (they then run ~3x slower to find hands, and
+        # nothing in this run would fix it): offer the split from the copy built here, without changing the models.
+        state = frame_meta_state(target)
+        if state == 'onnx' and have_meta_build():
+            if ask.yes('Meta\'s models on the Frame run the slower way (no ncnn copy; installed before it came in). '
+                       'Make the faster copy from the models built on this PC? (a few seconds; nothing is rebuilt and '
+                       'the Frame keeps the same models)'):
+                meta_tar = pack_meta(); files.append(meta_tar)
+                report.append('Meta\'s models: ncnn copy added (faster hand finding and tracking)')
+            else:
+                report.append('Meta\'s models: still the slower way (no ncnn copy); say yes next time, or pick Meta\'s '
+                              'models to add it')
+        elif state == 'onnx':
+            report.append('Meta\'s models on the Frame run the slower way (no ncnn copy) and this PC has no build of '
+                          'them: run this again and pick Meta\'s models (with your firmware) to add it')
     if models == 'meta':
         if firmware or a.rebuild or not have_meta_build():
             build_meta(firmware, ask)

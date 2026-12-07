@@ -8,12 +8,14 @@
 # Tracking models (optional; left out, the Frame's handtracking.conf is kept as it is):
 #   -Models umetrack                 UmeTrack (third_party/umetrack/README.md)
 #   -Models meta                     Meta's own Quest 3 models, built here on the PC from firmware you choose:
-#   -Models meta -Firmware <URL|zip> best: your firmware archive's URL. The builds the tools were tested on are picked
+#   -Models meta -Firmware <URL>     the BASE URL of your firmware archive (its main address),
+#                                    not a link to one firmware file. The builds the tools were tested on are picked
 #                                    from it (Quest 3 53145330025800520 for the hand, detector and microgesture
 #                                    models; 51943020052200520 for the motion model) and only their ODM partitions are
-#                                    fetched. Or OTA zips (paths or direct URLs; repeat -Firmware or separate with
-#                                    commas). Without -Firmware you're asked, unless models built on an earlier run
+#                                    fetched. Without -Firmware you're asked, unless models built on an earlier run
 #                                    are there (-Rebuild to build again).
+#   -FirmwareZip <path|URL>          advanced, instead of -Firmware: OTA zips you already have (repeat it or separate
+#                                    with commas). Both builds above, or Meta's models come without the motion model.
 #   -Python <exe>                    Python 3.11-3.13 to build with (default: py -3, python, python3). Needs the
 #                                    packages in requirements.txt; you're offered a pip install if they're missing.
 # Meta's models hold Meta's weights: they're built and kept in %LOCALAPPDATA%\frame-hand-tracking (private, never
@@ -30,6 +32,7 @@ param(
     [ValidateSet("", "umetrack", "meta")]
     [string]$Models = "",
     [string[]]$Firmware = @(),
+    [string[]]$FirmwareZip = @(),
     [string]$Python = "",
     [switch]$Rebuild,
     [switch]$NoSshKey
@@ -139,15 +142,15 @@ function Build-MetaModels([string]$stage) {
     $fabArgs = @()
     $archive = $null
     foreach ($f in $Firmware) {
-        if ($f -match '^https?://' -and $f -notmatch '\.zip($|\?)') {
-            if ($archive) { throw "Only one archive URL at a time (got $archive and $f)" }
-            $archive = $f; $fabArgs += @("--archive", $f)
-        } elseif ($f -match '^https?://') {
-            $fabArgs += @("--zip", $f)
-        } else {
-            if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { throw "Firmware zip not found: $f" }
-            $fabArgs += @("--zip", (Resolve-Path -LiteralPath $f).Path)
+        if ($f -match '^zip:') {  # -FirmwareZip
+            $z = $f.Substring(4)
+            if ($z -match '^https?://') { $fabArgs += @("--zip", $z); continue }
+            if (-not (Test-Path -LiteralPath $z -PathType Leaf)) { throw "Firmware zip not found: $z" }
+            $fabArgs += @("--zip", (Resolve-Path -LiteralPath $z).Path)
+            continue
         }
+        if ($archive) { throw "Only one archive URL at a time (got $archive and $f)" }
+        $archive = $f; $fabArgs += @("--archive", $f)
     }
     if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }  # no stale files from an earlier build
     & $exe @pre $fab @fabArgs --out $work --stage $stage
@@ -157,21 +160,37 @@ function Build-MetaModels([string]$stage) {
 $metaTar = $null
 if (-not $Uninstall -and $Models -eq "meta") {
     $stage = Join-Path $env:LOCALAPPDATA "frame-hand-tracking\meta-models"
+    # -Firmware: the archive's base URL only (one firmware file leaves out the motion model's build); zips you already
+    # have go through -FirmwareZip.
+    $isFile = { param($u) $u -match '\.zip($|\?)' -or -not ($u -match '^https?://') }
     $Firmware = @($Firmware | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+    foreach ($f in $Firmware) {
+        if (& $isFile $f) {
+            throw "-Firmware takes your firmware archive's BASE URL (its main address), not one firmware file ($f). Zips you already have: -FirmwareZip (both builds 53145330025800520 and 51943020052200520, or no motion model)."
+        }
+    }
+    $zips = @($FirmwareZip | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim().Trim('"') } | Where-Object { $_ })
+    if ($zips.Count -eq 1) {
+        Write-Host "[fht] Note: one zip only: unless it's build 51943020052200520, Meta's models come without the motion model (EMM)."
+    }
+    $Firmware += @($zips | ForEach-Object { "zip:$_" })
     $cached = Test-Path (Join-Path $stage "fwdpe_1view_int8.onnx")
     if ($Firmware.Count -eq 0 -and (-not $cached -or $Rebuild)) {
         Write-Host "[fht] Meta's models are built from Quest 3 firmware you provide (nothing Meta-owned ships with this repo)."
-        Write-Host "[fht] Give your firmware archive's URL (it picks the right builds and fetches only what's needed),"
-        Write-Host "      or a Quest 3 OTA zip: build 53145330025800520 (path or direct URL)."
-        $ans = Read-Host "[fht] Archive URL or zip"
-        $ans = $ans.Trim().Trim('"')
-        if (-not $ans) { throw "No firmware given" }
-        $Firmware = @($ans)
-        if ($ans -match '\.zip($|\?)' -or -not ($ans -match '^https?://')) {
-            $emm = Read-Host "[fht] Optional, for the motion model: Quest 3 build 51943020052200520 zip (path or URL; Enter to skip)"
-            $emm = $emm.Trim().Trim('"')
-            if ($emm) { $Firmware += $emm }
+        Write-Host "[fht] Give the BASE URL of your firmware archive (its main address), not a link to one firmware file."
+        Write-Host "      It picks the two builds it needs by itself (one is the motion model's) and fetches only the parts"
+        Write-Host "      it needs."
+        for ($try = 0; $try -lt 3 -and $Firmware.Count -eq 0; $try++) {
+            $ans = (Read-Host "[fht] Firmware archive base URL").Trim().Trim('"')
+            if (-not $ans) { throw "No firmware archive given" }
+            if (& $isFile $ans) {
+                Write-Host "[fht] That looks like a single firmware file. Give the archive's base URL instead (its main address):"
+                Write-Host "      one file leaves out the motion model. (Zips you already have: -FirmwareZip.)"
+            } else {
+                $Firmware = @($ans)
+            }
         }
+        if ($Firmware.Count -eq 0) { throw "No firmware archive base URL given" }
     }
     if ($Firmware.Count -gt 0) {
         Build-MetaModels $stage
@@ -188,6 +207,36 @@ if (-not $Uninstall -and $Models -eq "meta") {
     if (Test-Path $metaTar) { Remove-Item $metaTar }
     tar -czf $metaTar -C $stage .
     if ($LASTEXITCODE -ne 0) { throw "Couldn't pack Meta's models" }
+}
+
+# Keeping the Frame's models (no -Models), but Meta's there may predate ncnn: they then run the slower way (~3x slower
+# to find hands), and nothing in this run would fix it. Offer the split from the copy built on this PC (no rebuild,
+# same models, the Frame's model choice untouched).
+if (-not $Uninstall -and -not $Models) {
+    $stage = Join-Path $env:LOCALAPPDATA "frame-hand-tracking\meta-models"
+    if (Test-Path (Join-Path $stage "fwdpe_1view_int8.onnx")) {
+        $d = '~/.local/share/frame-hand-tracking/models/umetrack'
+        $probe = "if ls $d/fwdpe_*.onnx >/dev/null 2>&1; then [ -f $d/fwdpe_backbone.table ] && echo ncnn || echo onnx; else echo none; fi"
+        $ErrorActionPreference = "Continue"
+        $state = (& $sshExe @keyOpts $Target $probe 2>$null | Select-Object -Last 1)
+        $ErrorActionPreference = "Stop"
+        if ("$state".Trim() -eq "onnx") {
+            $ans = Read-Host "[fht] Meta's models on the Frame run the slower way (no ncnn copy; installed before it came in). Make the faster copy from the ones built on this PC? A few seconds, nothing rebuilt [Y/n]"
+            if (-not $ans -or $ans -match '^[Yy]') {
+                $py = Find-Python
+                $pre = $py.pre
+                & $py.exe @pre (Join-Path $repo "tools\umetrack\split_backbone.py") $stage
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Host "[fht] Couldn't split off the image backbones (see above): Meta's models stay the slower way"
+                } else {
+                    $metaTar = Join-Path $env:TEMP "fht-meta-models.tar.gz"
+                    if (Test-Path $metaTar) { Remove-Item $metaTar }
+                    tar -czf $metaTar -C $stage .
+                    if ($LASTEXITCODE -ne 0) { throw "Couldn't pack Meta's models" }
+                }
+            }
+        }
+    }
 }
 
 $files = @("$PSScriptRoot\frame_install.sh")

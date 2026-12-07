@@ -78,6 +78,7 @@ public:
         detect_every_ = std::max(1, cfg.get_int("mediapipe_detect_every_n_when_tracking", 3));
         idle_after_s_ = cfg.get_double("idle_search_after_s", 5);
         idle_search_ms_ = cfg.get_double("idle_search_ms", 100);
+        held_search_ms_ = cfg.get_double("idle_search_held_ms", 500);
         std::string only = cfg.get_string("mediapipe_cameras", "all");
         debug_dir_ = cfg.get_path("mediapipe_debug_dir", "");
         debug_every_s_ = cfg.get_double("mediapipe_debug_every_s", 3.0);
@@ -109,6 +110,7 @@ public:
         // Its per-camera convolutions in ncnn like the tracking network's (umetrack_backbone, split_net.h).
         std::string det_backbone = cfg.get_string("umetrack_backbone", "ncnn_int8"), det_how;
         int det_check = std::max(0, cfg.get_int("umetrack_backbone_check", 0));
+        bool logged_engine = false;
         for (size_t i = 0; i < rig.cameras.size(); ++i) {
             const CameraCalibration& c = rig.cameras[i];
             if (!c.calibrated) continue;
@@ -119,9 +121,14 @@ public:
             cam->kb4 = c.kb4;
             cam->head_from_camera = c.head_from_camera;
             cam->search = search == "all" || search.find(c.name) != std::string::npos;
-            if (!cam->models.load(dir, lite, threads, error)) {
+            if (!cam->models.load(dir, lite, threads, error, cfg.get_string("mediapipe_engine", "ncnn"))) {
                 error += " (models are installed into " + dir + ")";
                 return false;
+            }
+            if (!logged_engine) {
+                std::fprintf(stderr, "fht-trackerd: mediapipe: palm detector and landmarks in %s\n",
+                             cam->models.engine_note().c_str());
+                logged_engine = true;
             }
             if (cam->search && use_meta) {
                 std::string e;
@@ -165,15 +172,24 @@ public:
             bool any = false;
             for (auto& c : cams_) any = any || c->tracks[0].active || c->tracks[1].active;
             if (any) last_hand_ = now;
+            // A controller moving in a hand: look only every idle_search_held_ms; resting in it (maybe put down):
+            // every idle_search_ms (as in UmeTrack).
+            bool resting = (in.held & ~in.paused & 3) != 0;
             bool idle = !any && idle_search_ms_ > 0 &&
                         std::chrono::duration<double>(now - last_hand_).count() > idle_after_s_;
+            double pace = 0;
+            if (!any) {
+                if (resting) pace = idle_search_ms_;
+                else if (held_search_ms_ > 0 && (in.held & 3)) pace = std::max(held_search_ms_, idle ? idle_search_ms_ : 0.0);
+                else if (idle) pace = idle_search_ms_;
+            }
             if (idle != idle_logged_) {
                 idle_logged_ = idle;
                 if (idle) std::fprintf(stderr, "fht-trackerd: mediapipe: no hands for %.0f s: searching every %.0f ms (idle)\n",
                                        idle_after_s_, idle_search_ms_);
             }
-            if (idle) {
-                searching_now = std::chrono::duration<double, std::milli>(now - last_idle_search_).count() >= idle_search_ms_;
+            if (pace > 0) {
+                searching_now = std::chrono::duration<double, std::milli>(now - last_idle_search_).count() >= pace;
                 if (searching_now) last_idle_search_ = now;
             }
         }
@@ -535,8 +551,9 @@ private:
     float min_palm_ = 0.25f, min_presence_ = 0.5f, keep_presence_ = 0.4f, min_meta_ = 0.6f;
     bool meta_only_ = false, meta_direct_ = false;
     int detect_every_ = 3;
-    double idle_after_s_ = 5, idle_search_ms_ = 100;
+    double idle_after_s_ = 5, idle_search_ms_ = 100, held_search_ms_ = 500;
     Clock::time_point last_hand_ = Clock::now(), last_idle_search_{};
+
     bool idle_logged_ = false;
     int detect_per_frame_ = 1;
     bool meta_batch_ = true, batch_now_ = false;

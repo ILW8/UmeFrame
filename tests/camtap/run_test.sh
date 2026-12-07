@@ -3,7 +3,8 @@
 # with buffers XRService queues as dma-bufs, alternating between two sets (dmabuf). Each saved frame's metadata must
 # hold that frame's sequence number, so a buffer the daemon has but XRService no longer uses fails the test. The fake
 # camera lives at /dev/video77: with no writable /dev, the test reruns itself in a private mount namespace with its
-# own /dev and /run/user (needs unprivileged user namespaces). Usage: tests/camtap/run_test.sh <build-dir>
+# own /dev and /run/user (needs unprivileged user namespaces). FHT_CAMTAP_TEST=1 lets the shim take the fake's memfds
+# for dma-bufs. Usage: tests/camtap/run_test.sh <build-dir>
 set -euo pipefail
 B=$(cd "${1:-build}" && pwd)
 SRC=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +24,7 @@ for mode in mmap dmabuf; do
     OUT=$(mktemp -d)
     HOME=$OUT "$B/fht_camtap_dump" 3 > "$OUT/dump.log" 2>&1 &
     sleep 0.5
-    LD_PRELOAD="$B/libfht_camtap.so $B/libfake_v4l2.so" "$B/XRService" 4 "$mode"
+    FHT_CAMTAP_TEST=1 LD_PRELOAD="$B/libfht_camtap.so $B/libfake_v4l2.so" "$B/XRService" 4 "$mode"
     wait
     cat "$OUT/dump.log"
     seq=$(sed -n 's/.*saved video77_b.png (seq \([0-9]*\)).*/\1/p' "$OUT/dump.log")

@@ -9,8 +9,22 @@ FrameKind ExposureClassifier::classify(int camera, int64_t ts, float mean) {
     State& c = cams_[camera];
     FrameKind k = FrameKind::Unknown;
     if (c.seen) {
+        // Rhythm: even gaps (fast camera mode) vs the pairs' short / long gaps.
+        int64_t gap = ts - c.last_ts;
+        bool even = gap > 0 && gap < kEvenMaxGapNs && c.prev_gap > 0 && std::llabs(gap - c.prev_gap) <= kEvenNs;
+        c.even_run = even ? c.even_run + 1 : 0;
+        c.uneven_run = even ? 0 : c.uneven_run + 1;
+        c.prev_gap = gap > 0 && gap < kEvenMaxGapNs ? gap : 0;
         float hi = std::max(mean, c.last_mean), lo = std::min(mean, c.last_mean);
-        if (hi >= kContrast * lo && hi - lo >= kMinStep) {
+        bool contrast = hi >= kContrast * lo && hi - lo >= kMinStep;
+        // Steady ends at the first contrast call (dark frames are back) or when the rhythm stays uneven (pairs in a
+        // dark room); a dropped frame here and there (one or two uneven gaps) doesn't end it.
+        if (contrast) c.even_run = 0, c.steady = false;
+        else if (c.even_run >= kSteadyRun) c.steady = true;
+        else if (c.uneven_run >= kUnsteadyRun) c.steady = false;
+        if (c.steady) {
+            k = FrameKind::Scene;
+        } else if (contrast) {
             // Clear call against the previous frame, which was then the other kind: note its level too.
             k = mean > c.last_mean ? FrameKind::Scene : FrameKind::Dark;
             float& other = k == FrameKind::Scene ? c.dark_level : c.scene_level;
@@ -27,7 +41,7 @@ FrameKind ExposureClassifier::classify(int camera, int64_t ts, float mean) {
         }
         // Diagnostics: which place in the pair the scene frames hold (one interval only; a longer gap spans a
         // dropped frame and says nothing).
-        if (k == FrameKind::Scene && ts > c.last_ts) {
+        if (k == FrameKind::Scene && !c.steady && ts > c.last_ts) {
             int64_t gap = ts - c.last_ts;
             int slot = gap < kSceneGapNs ? 1 : gap < 28'000'000 ? 0 : -1;
             if (slot >= 0) {

@@ -17,6 +17,10 @@
 		.chip.k1 .dot { background-color: #ff7eb6; }
 		.chip.k2 .dot { background-color: #4fe0c8; }
 		.chip.k3 .dot { background-color: #a3a3b2; }
+		.chip.k4 { border-color: #5ad17a59; color: #b8f0c8; }
+		.chip.k4 .dot { background-color: #5ad17a; }
+		.chip.k5 { border-color: #ff5a5a66; color: #ffb0b0; }
+		.chip.k5 .dot { background-color: #ff5a5a; }
 
 		#bar { margin-bottom: 20dp; }
 		.tabs { display: flex; flex-direction: row; padding: 5dp; border-radius: 16dp; background-color: #121218; border-width: 1dp; border-color: #22222c; }
@@ -78,7 +82,7 @@
 			<div class="col"><div class="name">UmeFrame</div><div class="sub">Changes apply instantly, unless they say otherwise</div></div>
 		</div>
 		<div class="row">
-			<div class="chip row" data-for="c : chips" data-class-k1="c.kind == 1" data-class-k2="c.kind == 2" data-class-k3="c.kind == 3"><span class="dot"></span><span>{{c.text}}</span></div>
+			<div class="chip row" data-for="c : chips" data-class-k1="c.kind == 1" data-class-k2="c.kind == 2" data-class-k3="c.kind == 3" data-class-k4="c.kind == 4" data-class-k5="c.kind == 5"><span class="dot"></span><span>{{c.text}}</span></div>
 		</div>
 	</div>
 

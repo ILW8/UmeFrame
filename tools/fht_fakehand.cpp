@@ -77,7 +77,8 @@ int main(int argc, char** argv) {
         HandState rh = make_synthetic_hand(Side::Right, rp, rsp, t_ns);
 
         wire::Packet p = make_packet(left.process(lh, head), right.process(rh, head), seq++, t_ns);
-        sock.send(&p, sizeof(p));
+        uint8_t buf[kWireBytes];
+        sock.send(buf, encode_packet(p, buf));
         bool sys = (p.hands[0].buttons | p.hands[1].buttons) & wire::kSystem;
         if (sys && !last_sys) std::printf("t=%.1fs  SYSTEM button sent (dashboard gesture)\n", t);
         last_sys = sys;

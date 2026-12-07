@@ -198,6 +198,7 @@ struct Ui {
 };
 
 int run_preview(const std::string& out, const std::string& show, const std::string& assets, Paths paths) {
+    paths.xrservice_settings.clear();  // previews don't read the headset's camera settings
     Gl gl;
     std::string err;
     if (!gl.init(err) || !RmlGL3::Initialize(&err)) { logf("%s", err.c_str()); return 1; }
@@ -253,6 +254,30 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
     Hooks hooks;
     hooks.close = [&quit] { quit = true; };  // the page's Close button: the app quits and leaves the dashboard's bar
     hooks.restart_tracker = [] { return systemctl({"--no-block", "restart", "fht-trackerd"}) == 0; };
+    hooks.fast_hands = [](const std::string& rate) {
+        // fast_hands.sh next to this app, as its own transient systemd unit (not one of SteamVR's processes, so nothing
+        // SteamVR does to its own stops it halfway; it restarts XRService).
+        std::string script = exe_dir() + "/fast_hands.sh";
+        if (access(script.c_str(), X_OK) != 0) return false;
+        std::vector<std::string> args = {"--no-block", "--collect", "--quiet", "--unit=fht-fast-hands-" + std::to_string(getpid()),
+                                         script};
+        if (rate == "off") args.push_back("off");
+        else { args.push_back("on"); args.push_back(rate); }
+        pid_t pid = fork();
+        if (pid < 0) return false;
+        if (pid == 0) {
+            std::vector<char*> argv = {const_cast<char*>("systemd-run"), const_cast<char*>("--user")};
+            for (const std::string& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+            argv.push_back(nullptr);
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) { dup2(null_fd, STDOUT_FILENO); dup2(null_fd, STDERR_FILENO); }
+            execvp("systemd-run", argv.data());
+            _exit(127);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    };
     hooks.tracker_running = [] {
         int r = systemctl({"is-active", "--quiet", "fht-trackerd"});
         return r < 0 ? -1 : r == 0 ? 1 : 0;

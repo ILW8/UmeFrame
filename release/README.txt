@@ -28,10 +28,13 @@ Install
      recordings (~85 MB, used to tune the fast 8-bit models). UmeTrack's license is CC BY-NC 4.0: non-commercial
      use only. It doesn't come with this release; each PC fetches its own copy.
   2) Meta's Quest 3 models - the best tracking, plus microgestures (thumb swipes and taps). They're built here on
-     your PC from Quest 3 firmware you provide; nothing of Meta's comes with this release. Give the installer the URL
-     of a Quest firmware archive, or Quest 3 OTA zips:
+     your PC from Quest 3 firmware you provide; nothing of Meta's comes with this release. Give the installer the
+     BASE URL of your Quest firmware archive (its main address), NOT a link to one firmware file. It picks the two
+     builds it needs by itself and fetches only the parts it needs:
        - build 53145330025800520 (hand pose, detector, microgestures)
-       - build 51943020052200520 (optional: the motion model)
+       - build 51943020052200520 (the motion model, EMM)
+     (OTA zips you already have: --firmware-zip, below. Give both builds, or Meta's models come without the motion
+     model.)
      UmeTrack is installed too: if Meta's models don't start on the Frame, the tracker uses UmeTrack instead.
   The first time, the installer also downloads the Python packages that build the models (PyTorch CPU and a few
   others, a few hundred MB). Each build takes a few minutes and every file is checked against the tested build
@@ -53,11 +56,11 @@ Install
 
 Without the questions
   install.bat --target steamos@192.168.1.50 --yes                      (UmeTrack, the defaults)
-  install.bat --target steamos@192.168.1.50 --models meta --firmware https://<firmware archive>
-  install.bat --target steamos@192.168.1.50 --models meta --firmware q3_53145330025800520.zip --firmware q3_51943020052200520.zip
+  install.bat --target steamos@192.168.1.50 --models meta --firmware https://<your firmware archive>/   (its base URL)
+  install.bat --target steamos@192.168.1.50 --models meta --firmware-zip q3_53145330025800520.zip --firmware-zip q3_51943020052200520.zip
   install.bat --target steamos@192.168.1.50 --lab-hands lite --yes
   install.bat --pc-only                     (just this PC's SteamVR driver)
-  install.bat --target steamos@192.168.1.50 --uninstall
+  install.bat --target steamos@192.168.1.50 --uninstall      (or uninstall.bat; add --purge to delete settings too)
   (Linux: ./install.sh with the same options; --help lists them all.)
 
 On the Frame

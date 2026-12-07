@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "backends/ncnn_net.h"
 #include "backends/ort_session.h"
 #include "fht/math.h"
 
@@ -50,7 +51,12 @@ struct HandLandmarks {
 class HandModels {
 public:
     // `lite`: MediaPipe's smaller models (palm_detection_lite / hand_landmark_lite: landmarks ~40% faster).
-    bool load(const std::string& dir, bool lite, int threads, std::string& error);
+    // `engine` (mediapipe_engine): "ncnn" runs them in ncnn when their .ncnn files are there and the tracker has
+    // ncnn, otherwise in ONNX Runtime (engine_note() says why); "onnx" always in ONNX Runtime.
+    bool load(const std::string& dir, bool lite, int threads, std::string& error, const std::string& engine = "ncnn");
+    bool in_ncnn() const { return ncnn_; }
+    // How load() went for the engine, for the log: "ncnn", or "ONNX Runtime (<why>)".
+    const std::string& engine_note() const { return engine_note_; }
 
     // Palms in the whole image. `quarter_turns` (0-3) turns the image before detection (the slam cameras are
     // rolled ~135 degrees; hands at some angles are only found after a turn). Results are in image pixels.
@@ -67,6 +73,9 @@ public:
 
 private:
     OrtSession detector_, landmarker_;
+    NcnnNet detector_ncnn_, landmarker_ncnn_;  // mediapipe_engine = ncnn
+    bool ncnn_ = false;
+    std::string engine_note_;
     Tensor det_in_, det_out_[2], lm_in_[2], lm_out_[2][4];
     std::vector<std::array<float, 2>> anchors_;
 };

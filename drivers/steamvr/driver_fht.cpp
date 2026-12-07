@@ -192,6 +192,10 @@ struct Inbox {
     std::chrono::steady_clock::time_point received{};
     wire::Packet ahead{};  // the latest look-ahead packet (wire::kAhead), kept apart so it never hides a real one
     bool have_ahead = false;
+    // Every real packet since RunFrame last looked, oldest first: over Wi-Fi they often come in bunches, and with only
+    // the latest kept, the ones in between were lost to the interpolation (Minty, 2026-12-07: 0% lost on the network,
+    // yet the driver saw one packet per ~25 ms of the Frame's 11).
+    std::deque<wire::Packet> backlog;
 };
 
 int64_t steady_ns(std::chrono::steady_clock::time_point t) {
@@ -286,9 +290,6 @@ public:
     // each SteamVR toggles its own dashboard: once they disagree (one closed some other way), every gesture opens
     // one and closes the other. The Frame draws the dashboard you see, so by default only the Frame sends it.
     void set_system_button(bool on) { system_button_ = on; }
-    // BFR compatibility: -1 = the gesture's own system click, 0 = held back, 1 = pressed (see RunFrame).
-    void force_system(int f) { sys_force_ = f; }
-    void set_bfr_out(bool out) { bfr_out_ = out; }
     void set_priorities(int tracked, int lost) {
         prio_tracked_ = tracked;
         prio_lost_ = lost;
@@ -319,6 +320,32 @@ public:
 
     // `yield`: a controller is in this hand; report the hand as not tracked and hand the role back right away.
     // `ahead`/`ahead_ts`: the tracker's look-ahead for this hand (one camera frame later), if any.
+    // A packet that came in a bunch before the newest: placed, smoothed and added to the interpolation frames (only
+    // if it's newer than what's there), nothing sent to SteamVR. update() does the newest.
+    void ingest(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, int64_t ts, bool yield) {
+        if (id_ == vr::k_unTrackedDeviceIndexInvalid || yield || !w || !w->tracked || !hmd.bPoseIsValid) return;
+        if (!interp_buf_.empty() && ts <= interp_buf_.back().ts) return;
+        if (ts <= last_smoothed_ts_) return;
+        if (!have_pre_) {  // what was shown before this bunch, for the snap easing when the newest arrives
+            pre_buf_ = interp_buf_;
+            have_pre_ = true;
+        }
+        const auto& m = hmd.mDeviceToAbsoluteTracking.m;
+        Pose head{{m[0][3], m[1][3], m[2][3]}, quat_from_matrix(m)};
+        HandState hs = to_hand_state(*w);
+        thumb_frames_from_bend(hs, thumb_axis_);
+        Pose aim = head * to_pose(w->aim);
+        for (auto& j : hs.joints) j.pose = head * j.pose;
+        if (smooth_) {
+            smooth_meta(hs, ts);
+            smooth_aim(aim, ts);
+        }
+        last_smoothed_ts_ = ts;
+        add_frame(hs, aim, ts, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count());
+        ++ingested_;
+    }
+
     void update(const wire::Hand* w, const vr::TrackedDevicePose_t& hmd, int64_t ts, bool yield = false,
                 const wire::Hand* ahead = nullptr, int64_t ahead_ts = 0) {
         if (id_ == vr::k_unTrackedDeviceIndexInvalid) return;
@@ -333,7 +360,7 @@ public:
         {
             // Dropout watch: log each gap over 200 ms with why the hand wasn't shown.
             auto t = std::chrono::steady_clock::now();
-            const char* why = yield ? (bfr_out_ ? "stepped out (BFR compatibility)" : "controller in this hand") : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
+            const char* why = yield ? "controller in this hand" : !w ? "no fresh hand packets" : !w->tracked ? "tracker sent the hand as not tracked"
                                                                         : "headset pose not valid";
             if (!tracked && was_tracked_) { gap_start_ = t; gap_why_ = why; }
             if (tracked && !was_tracked_ && gap_start_ != std::chrono::steady_clock::time_point{}) {
@@ -366,6 +393,7 @@ public:
                 smooth_meta(hs, ts);
                 smooth_aim(aim, ts);
             }
+            last_smoothed_ts_ = ts;
             // Look-ahead: the predicted frame's motion (raw prediction against this raw frame) added to the smoothed
             // frame, so it's smoothed alike without stepping the filters with a guess.
             Sample next{};
@@ -439,15 +467,15 @@ public:
             p.vecPosition[1] = dev.position.y;
             p.vecPosition[2] = dev.position.z;
             p.qRotation = to_vr(dev.orientation);
-            if (interp_vel_ > 0) {
+            if (interp_vel_ > 0 || interp_ang_ > 0) {
                 // The interpolated motion's own velocity (smooth across camera frames), so SteamVR carries the hand on
                 // to the moment the frame is displayed, plus interp_predict_ms further (a pose that old).
                 // The Index-style pose moves with the hand: the aim's velocity plus the turn about the offset between them.
-                Vec3 v = hand_dev ? iv_ + cross(iw_, dev.position - aim.position) : iv_;
+                Vec3 v = hand_dev ? iv_ + cross(iw_ * (interp_ang_ > 0 ? 1.0f : 0.0f), dev.position - aim.position) : iv_;
                 const float vel[3] = {v.x, v.y, v.z}, ang[3] = {iw_.x, iw_.y, iw_.z};
                 for (int c = 0; c < 3; ++c) {
                     p.vecVelocity[c] = vel[c] * interp_vel_;
-                    p.vecAngularVelocity[c] = ang[c] * interp_vel_;
+                    p.vecAngularVelocity[c] = ang[c] * interp_ang_;
                 }
                 // Not with the look-ahead: both push the hand ahead, and together they jitter (Minty, 2026-11-25).
                 int64_t nn = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -506,7 +534,7 @@ public:
             last_pt_ = pt;
             if (pt_active_ && tnow - pt_start_ >= std::chrono::milliseconds(100)) pt_active_ = false;
             send_bool(passthrough_click_, pt_active_);
-            bool sys = system_button_ && (sys_force_ >= 0 ? sys_force_ == 1 : (w->buttons & wire::kSystem) != 0);
+            bool sys = system_button_ && (w->buttons & wire::kSystem) != 0;
             send_bool(system_click_, sys);
             update_gestures(w->gestures);
             if (sys != last_system_) log("%s system button %s", serial(), sys ? "DOWN" : "up");
@@ -601,8 +629,10 @@ public:
                 }
                 if (delay_n_ > 0)
                     log("%s interpolation: shown %.0f ms behind the cameras' delivery (%.0f ms lateness allowance), %d "
-                        "frames carried on past a late camera frame, look-ahead used on %d%% of display frames",
-                        serial(), delay_sum_ / delay_n_, late_ms_, interp_late_, look_frames_ * 100 / delay_n_);
+                        "frames carried on past a late camera frame, look-ahead used on %d%% of display frames, %d camera "
+                        "frames taken from packets that came in a bunch",
+                        serial(), delay_sum_ / delay_n_, late_ms_, interp_late_, look_frames_ * 100 / delay_n_, ingested_);
+                ingested_ = 0;
                 delay_sum_ = 0;
                 delay_n_ = interp_late_ = look_frames_ = 0;
                 for (int b = 0; b < 4; ++b) { mot_sp_[b] = 0; mot_n_[b] = 0; }
@@ -692,12 +722,42 @@ public:
         look_full_ = std::max(full_mps, still_mps + 0.01f);
     }
 
-    void set_interpolation(float delay_ms, float extrapolate_ms, float velocity, float predict_ms, bool lookahead) {
+    void set_interpolation(float delay_ms, float extrapolate_ms, float velocity, float predict_ms, bool lookahead,
+                           float angular = -1, float window_ms = 30) {
         interp_look_ = lookahead;
         interp_vel_ = velocity;
+        interp_ang_ = angular < 0 ? velocity : angular;
+        vel_window_ns_ = static_cast<int64_t>(std::clamp(window_ms, 5.0f, 200.0f) * 1e6f);
         interp_predict_ms_ = predict_ms;
         interp_delay_ms_ = delay_ms;
         interp_extra_ms_ = extrapolate_ms;
+    }
+
+    // One camera frame into the interpolation (in the room, smoothed), arriving at `now`.
+    void add_frame(const HandState& hs, const Pose& aim, int64_t ts, int64_t now) {
+        if (!interp_buf_.empty() && ts < interp_buf_.back().ts) interp_buf_.clear();  // camera clock went back
+        double off = static_cast<double>(now - ts) * 1e-6;  // ms: arrival minus capture (plus a clock offset)
+        if (!interp_buf_.empty()) {
+            double cam_gap = static_cast<double>(ts - interp_buf_.back().ts) * 1e-6;
+            if (cam_gap > 5 && cam_gap < 150) {
+                gap_ms_ += 0.1f * (static_cast<float>(cam_gap) - gap_ms_);
+            }
+            double since = static_cast<double>(now - interp_buf_.back().arrived) * 1e-9;
+            off_min_ = std::min(off_min_ + 0.5 * since, off);  // the fastest delivery, creeping up 0.5 ms/s
+        } else if (!interp_clock_ok_) {
+            off_min_ = off;
+        }
+        if (std::fabs(off - off_min_) > 500) off_min_ = off;  // clocks jumped
+        interp_clock_ok_ = true;
+        double late = std::min(off - off_min_, 60.0);  // a one-off hiccup mustn't push the delay up for long
+        late_ms_ = std::max(late, late_ms_ + 0.02 * (late - late_ms_) - 0.05);  // follows peaks, eases down
+        interp_buf_.push_back({ts, now, hs, aim});
+        // Keep the frames by time, not count: at 90 a second four frames are only ~33 ms, less than a stream's
+        // lateness allowance over Wi-Fi, so the shown time fell before the oldest frame and the hand stuck and
+        // jumped (Minty, 2026-12-07: juddery and bouncy over Steam Link with fast hands).
+        while (interp_buf_.size() > 3 && (interp_buf_.size() > 48 || interp_buf_.back().ts - interp_buf_[1].ts > kInterpKeepNs))
+            interp_buf_.pop_front();
+        ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins
     }
 
     // Interpolation: keeps the last few camera frames (smoothed, in the room) with their capture times, and shows
@@ -714,27 +774,11 @@ public:
         std::deque<Sample> old_buf;
         bool new_frame = interp_buf_.empty() || ts != interp_buf_.back().ts;
         bool snap_check = new_frame && look_ease_ms_ > 0 && look_last_ok_ && !interp_buf_.empty();
-        if (snap_check) old_buf = interp_buf_;
+        if (snap_check) old_buf = have_pre_ && !pre_buf_.empty() ? pre_buf_ : interp_buf_;
         if (new_frame) {
-            if (!interp_buf_.empty() && ts < interp_buf_.back().ts) interp_buf_.clear();  // camera clock went back
-            double off = static_cast<double>(now - ts) * 1e-6;  // ms: arrival minus capture (plus a clock offset)
-            if (!interp_buf_.empty()) {
-                double cam_gap = static_cast<double>(ts - interp_buf_.back().ts) * 1e-6;
-                if (cam_gap > 5 && cam_gap < 150) {
-                    gap_ms_ += 0.1f * (static_cast<float>(cam_gap) - gap_ms_);
-                }
-                double since = static_cast<double>(now - interp_buf_.back().arrived) * 1e-9;
-                off_min_ = std::min(off_min_ + 0.5 * since, off);  // the fastest delivery, creeping up 0.5 ms/s
-            } else if (!interp_clock_ok_) {
-                off_min_ = off;
-            }
-            if (std::fabs(off - off_min_) > 500) off_min_ = off;  // clocks jumped
-            interp_clock_ok_ = true;
-            double late = std::min(off - off_min_, 60.0);  // a one-off hiccup mustn't push the delay up for long
-            late_ms_ = std::max(late, late_ms_ + 0.02 * (late - late_ms_) - 0.05);  // follows peaks, eases down
-            interp_buf_.push_back({ts, now, hs, aim});
-            while (interp_buf_.size() > 4) interp_buf_.pop_front();
-            ease_start_ = std::chrono::steady_clock::now();  // for the motion log's phase bins
+            have_pre_ = false;
+            pre_buf_.clear();
+            add_frame(hs, aim, ts, now);
         }
         bool look = ahead && !interp_buf_.empty() && ahead->ts > interp_buf_.back().ts &&
                     ahead->ts - interp_buf_.back().ts < 100'000'000;
@@ -870,7 +914,11 @@ public:
         // Velocity of the shown motion: this step's, blended in from the previous step's over the step, so it doesn't
         // jump at each camera frame (a jump would make SteamVR's carry-on step too). Capped like Meta's preset.
         auto step_vel = [&](size_t i, Vec3& v, Vec3& w) {
-            const Sample& p0 = *seq[i];
+            // Over at least ~30 ms (one step at 30 a second; a few at 90): a single 11 ms step's velocity is three
+            // times as noisy, and SteamVR carries the hand on with it.
+            size_t j = i;
+            while (j > 0 && seq[i + 1]->ts - seq[j]->ts < vel_window_ns_) --j;
+            const Sample& p0 = *seq[j];
             const Sample& p1 = *seq[i + 1];
             float dt = static_cast<float>(p1.ts - p0.ts) * 1e-9f;
             if (dt <= 1e-4f) return;
@@ -993,8 +1041,7 @@ private:
     bool shown_known_ = false, shown_dash_ = false, shown_game_ = false;
     std::string last_pose_why_;
     std::string render_model_ = "{fht}fht_hand_invisible";
-    bool last_system_ = false, system_button_ = true, bfr_out_ = false;
-    int sys_force_ = -1;
+    bool last_system_ = false, system_button_ = true;
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
     bool tip_ok_ = false;
     bool last_pt_ = false, pt_active_ = false;  // passthrough press (in update)
@@ -1009,6 +1056,13 @@ private:
     bool meta_ready_ = false;
     bool interp_clock_ok_ = false;
     float interp_delay_ms_ = 0, interp_extra_ms_ = 20, interp_vel_ = 1, interp_predict_ms_ = 0;
+    static constexpr int64_t kInterpKeepNs = 200'000'000;  // frames kept for interpolation (beyond the newest)
+    int64_t last_smoothed_ts_ = 0;  // the newest frame through the smoothing filters (bunched packets go in order)
+    int ingested_ = 0;              // frames added from a bunch (before the newest), for the interpolation log
+    std::deque<Sample> pre_buf_;    // the frames as they were before a bunch's first ingest()
+    bool have_pre_ = false;
+    int64_t vel_window_ns_ = 30'000'000;  // shown velocity measured over at least this (interp_velocity_window_ms)
+    float interp_ang_ = 1;                // turn rate given to SteamVR, as a share (interp_angular_velocity)
     bool interp_look_ = true;       // use the tracker's look-aheads (interp_lookahead)
     // Look-ahead blending: how much of the prediction to use by hand speed (none when still: a still hand has no lag
     // to hide, only the prediction's noise), and easing the step when the real frame replaces the prediction.
@@ -1233,6 +1287,7 @@ public:
         }
         poll_shown(now);
         wire::Packet pkt, ahead;
+        std::deque<wire::Packet> backlog;
         bool fresh, have_ahead;
         std::chrono::steady_clock::time_point received_at;
         {
@@ -1243,6 +1298,7 @@ public:
             // A look-ahead only goes with the real packet it was made from (same sequence).
             have_ahead = fresh && inbox_.have_ahead && inbox_.ahead.sequence == pkt.sequence;
             if (have_ahead) ahead = inbox_.ahead;
+            backlog.swap(inbox_.backlog);
         }
         // How old is this hand data? Its timestamp is the camera exposure (Frame's CLOCK_MONOTONIC). On the Frame
         // that's our clock too; on the PC it isn't, so use the time since it arrived plus the Frame's
@@ -1315,6 +1371,10 @@ public:
                 if (!ar.empty())
                     log("pacing: hand packets arrive every %s; their camera captures every %s; SteamVR frames every %s",
                         ar.c_str(), ca.c_str(), ru.c_str());
+                uint32_t sent = seq_sent_.exchange(0), lost = seq_lost_.exchange(0);
+                if (sent > 0)
+                    log("network: %u of %u hand packets lost on the way (%.0f%%)%s", lost, sent, 100.0 * lost / sent,
+                        wire_compact_ ? "" : "; the Frame sends the old, larger packets (update it)");
             }
             if (late_n_ > 0)
                 log("network: hand packets arrive %.1f ms late on average, %.0f ms worst (vs the quickest; now counted in the age)",
@@ -1505,64 +1565,26 @@ public:
                         own_held_[s] ? "" : " (reported by the Frame)", side);
             }
         }
-        bfr_compat(now, fresh ? &pkt : nullptr, yield);
+        // Packets that arrived since the last frame, before the newest: each into the interpolation in order, so a
+        // bunch delivered together leaves no gap. Placed with the head pose at their own capture (room-space packets
+        // need none).
+        if (fresh)
+            for (const wire::Packet& b : backlog) {
+                if (b.sequence == pkt.sequence || b.timestamp_ns >= pkt.timestamp_ns) continue;
+                vr::TrackedDevicePose_t bh = hmd;
+                if (!((b.flags & wire::kRoomSpace) && use_room_space_) && head_at_capture_) {
+                    double earlier = (pkt.timestamp_ns - b.timestamp_ns) * 1e-9;
+                    auto when = now - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                          std::chrono::duration<double>(age_s + earlier));
+                    if (!head_history_.at(when, bh)) bh = hmd;
+                }
+                for (int s = 0; s < 2; ++s)
+                    if (hands_[s]) hands_[s]->ingest(&b.hands[s], bh, b.timestamp_ns, yield[s]);
+            }
         for (int s = 0; s < 2; ++s)
             if (hands_[s])
                 hands_[s]->update(fresh ? &pkt.hands[s] : nullptr, hmd, pkt.timestamp_ns, yield[s],
                                   have_ahead && ahead.hands[s].tracked ? &ahead.hands[s] : nullptr, ahead.timestamp_ns);
-    }
-
-    // BFR compatibility (bfr_compat = 1; the Frame only). While a PC game streams, Steam Link reads whatever holds
-    // each hand role on the Frame every frame and logs "Unsupported Prop_ControllerType_String fht_hand" for ours
-    // (~1150 lines a second), so vrlink.txt rolls over within minutes and Babble Frame Runtime, which finds the PC
-    // from that file's UDPServerAddresses line, loses it (2026-12-02/03; showing Steam Link our hands as Frame
-    // controllers through its binding didn't stop it). With this on, our hands step out of their roles while
-    // streaming with the dashboard closed. The dashboard gesture brings them back first, holding its own click back,
-    // and one press goes out once they hold their roles; they step out again a second after the dashboard closes.
-    // Every step in or out is a role change, and SteamVR breaks input after ~185, hence off by default.
-    void bfr_compat(std::chrono::steady_clock::time_point now, const wire::Packet* pkt, bool yield[2]) {
-        using std::chrono::milliseconds;
-        if (pkt) bfr_streaming_ = (pkt->flags & wire::kPcStreaming) != 0;
-        bool dash = st_known_ ? st_dash_ : ev_dash_;
-        if (dash) bfr_dash_seen_ = now, bfr_wake_until_ = {};
-        if (pkt) {
-            int side = -1;
-            for (int s = 0; s < 2; ++s)
-                if (pkt->hands[s].buttons & wire::kSystem) side = s;
-            bool sys = side >= 0;
-            if (sys && !bfr_sys_last_ && bfr_out_) {
-                bfr_wake_until_ = now + std::chrono::seconds(5);
-                bfr_press_side_ = side;
-                log("BFR compatibility: dashboard gesture (%s hand), so the hands take their roles back to open it",
-                    side ? "right" : "left");
-            }
-            bfr_sys_last_ = sys;
-        }
-        bool out = bfr_compat_ && on_frame_ && bfr_streaming_ && !no_data_ && now - bfr_dash_seen_ > milliseconds(1000) &&
-                   now >= bfr_wake_until_;
-        if (out != bfr_out_) {
-            bfr_out_ = out;
-            bfr_changed_ = now;
-            log(out ? "BFR compatibility: streaming with the dashboard closed, so the hands step out of their roles"
-                    : "BFR compatibility: the hands take their roles back (%s)",
-                !bfr_compat_ ? "setting off" : !bfr_streaming_ ? "not streaming" : dash ? "dashboard open"
-                                                                                       : "dashboard gesture");
-        }
-        // The gesture's own click is held back while the hand steps in (SteamVR hasn't given it the role yet);
-        // one 150 ms press goes out once it has held the role for 300 ms.
-        int force = -1;
-        if (bfr_press_side_ >= 0 && !bfr_out_) {
-            auto in_for = now - bfr_changed_;
-            if (in_for < milliseconds(300)) force = 0;
-            else if (in_for < milliseconds(450)) force = 1;
-            else bfr_press_side_ = -1;
-        }
-        for (int s = 0; s < 2; ++s) {
-            if (!hands_[s]) continue;
-            hands_[s]->force_system(s == bfr_press_side_ ? force : -1);
-            hands_[s]->set_bfr_out(bfr_out_ && !yield[s]);
-            yield[s] = yield[s] || bfr_out_;
-        }
     }
 
     // Controllers and hands together, per hand (rules in output/controller_handover.h): finds each side's
@@ -1656,7 +1678,6 @@ private:
         no_data_release_ms_ = std::max(500, cfg_.get_int("no_data_release_ms", 3000));
         streaming_controllers_first_ = cfg_.get_string("streaming_hands", "frame") == "controllers";
         handover_settle_ms_ = std::max(0, cfg_.get_int("handover_settle_ms", 500));
-        bfr_compat_ = cfg_.get_bool("bfr_compat", false);
         stream_start_ms_ = std::max(0, cfg_.get_int("stream_start_ms", 5000));
         head_at_capture_ = cfg_.get_bool("head_pose_at_capture", true);
         use_room_space_ = cfg_.get_bool("use_room_space_hands", true);
@@ -1670,9 +1691,9 @@ private:
         hs.release_ms = cfg_.get_int("controller_release_ms", 1500);
         hs.rest_mm = static_cast<float>(cfg_.get_double("controller_rest_mm", 2.0));
         hs.rest_deg = static_cast<float>(cfg_.get_double("controller_rest_deg", 1.0));
-        hs.rest_ms = cfg_.get_int("controller_rest_ms", 750);
+        hs.rest_ms = cfg_.get_int("controller_rest_ms", 400);
         hs.away_ms = cfg_.get_int("controller_away_ms", 300);
-        hs.rest_no_hand_ms = cfg_.get_int("controller_rest_no_hand_ms", 4000);
+        hs.rest_no_hand_ms = cfg_.get_int("controller_rest_no_hand_ms", 0);
         for (auto& h : held_) h.set(hs);
     }
 
@@ -1731,9 +1752,11 @@ private:
                                           meta_hand_filter_preset("pointer"));
             hands_[s]->set_interpolation(static_cast<float>(cfg_.get_double("interp_delay_ms", 0)),
                                          static_cast<float>(cfg_.get_double("interp_extrapolate_ms", 20)),
-                                         static_cast<float>(cfg_.get_double("interp_velocity", 1)),
+                                         interp_velocity_setting(),
                                          static_cast<float>(cfg_.get_double("interp_predict_ms", 0)),
-                                         cfg_.get_bool("interp_lookahead", true));
+                                         cfg_.get_bool("interp_lookahead", true),
+                                         interp_auto_setting("interp_angular_velocity", -1.0f, 0.0f),
+                                         interp_auto_setting("interp_velocity_window_ms", 30.0f, 200.0f));
             hands_[s]->set_max_speed(static_cast<float>(cfg_.get_double("max_hand_speed_mps", mp.max_speed[0])));
             // The hand model (fht_handview, on the Frame) is fed the same way as the debug skeleton view.
             hands_[s]->set_debug_view(cfg_.get_bool("debug_skeleton", false) || hand_model_wanted());
@@ -1801,14 +1824,36 @@ private:
                 inbox_.have_ahead = true;
                 continue;
             }
+            // Lost on the way: gaps in the real packets' sequence numbers (look-aheads share their real one's).
+            if (seq_have_ && p.sequence > seq_last_ && p.sequence - seq_last_ < 10000) {
+                seq_sent_ += p.sequence - seq_last_;
+                seq_lost_ += p.sequence - seq_last_ - 1;
+            }
+            if (!seq_have_ || p.sequence > seq_last_ || seq_last_ - p.sequence > 10000) seq_last_ = p.sequence;
+            seq_have_ = true;
+            if (n != static_cast<int>(sizeof(wire::Packet))) wire_compact_ = true;
             inbox_.packet = p;
             inbox_.have = true;
             inbox_.received = std::chrono::steady_clock::now();
+            inbox_.backlog.push_back(p);
+            while (inbox_.backlog.size() > 16) inbox_.backlog.pop_front();
         }
     }
 
     // The hand model on the Frame (hand_model in driver.txt): drawn by fht_handview, which the Frame's driver starts
     // with SteamVR and which reads its look from driver.txt too. The PC has no fht_handview.
+    // interp_velocity, interp_angular_velocity, interp_velocity_window_ms: auto (default) differs by where we run.
+    // Over Steam Link SteamVR predicts much further ahead, so the velocity's small wobbles were multiplied into a
+    // vibrating hand (Minty, 2026-12-07: velocity off "completely solved it" but felt laggy). On a PC auto = velocity
+    // on, turning off (it swings the fingertips most), measured over 200 ms: "hands feel smooth, and it feels like a
+    // reasonable amount of latency". On the Frame: velocity and turning on, over 30 ms. A number is used as it is.
+    float interp_velocity_setting() { return interp_auto_setting("interp_velocity", 1.0f, 1.0f); }
+    float interp_auto_setting(const char* key, float frame_value, float pc_value) {
+        std::string v = cfg_.get_string(key, "auto");
+        if (v == "auto" || v.empty()) return on_frame_ ? frame_value : pc_value;
+        return static_cast<float>(std::atof(v.c_str()));
+    }
+
     bool hand_model_wanted() {
         std::string m = cfg_.get_string("hand_model", "ghost");
         // Read by fht_handview; asked here too so they aren't reported as unknown settings.
@@ -1920,6 +1965,11 @@ private:
     int late_n_ = 0;
     UdpSocket sock_, head_tx_;
     std::atomic<uint32_t> hand_sender_{0};  // IPv4 of the Frame sending hands (head poses go back there)
+    // Real packets' sequence numbers (receive thread), for the lost-packet count in the log.
+    uint32_t seq_last_ = 0;
+    bool seq_have_ = false;
+    std::atomic<uint32_t> seq_sent_{0}, seq_lost_{0};
+    std::atomic<bool> wire_compact_{false};
     std::chrono::steady_clock::time_point sender_at_{}, other_logged_{};  // receive thread only
     uint32_t head_dest_logged_ = 0;
     std::chrono::steady_clock::time_point last_hello_{}, hello_ips_at_{};
@@ -1973,10 +2023,6 @@ private:
     }
     bool controllers_with_hands_ = true, yielding_[2] = {false, false}, own_held_[2] = {false, false};
     bool no_data_ = false, streaming_controllers_first_ = true;
-    // BFR compatibility (bfr_compat): see bfr_compat().
-    bool bfr_compat_ = false, bfr_streaming_ = false, bfr_out_ = false, bfr_sys_last_ = false;
-    int bfr_press_side_ = -1;
-    std::chrono::steady_clock::time_point bfr_dash_seen_{}, bfr_wake_until_{}, bfr_changed_{};
     bool ev_dash_ = true, st_known_ = false, st_dash_ = false;
     int stream_state_[2] = {0, 0};
     int no_data_release_ms_ = 3000, handover_settle_ms_ = 500, stream_start_ms_ = 5000;

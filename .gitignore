@@ -33,6 +33,7 @@ training_info.json
 # Third-party model files (UmeTrack, Mercury): users download these themselves
 *.onnx
 !third_party/mediapipe/*.onnx
+!third_party/mediapipe/*.ncnn.bin
 *.pt
 *.pth
 *.torch.bin

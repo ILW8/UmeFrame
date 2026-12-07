@@ -7,7 +7,10 @@
 //  - Does nothing unless our daemon is listening on /run/user/<uid>/fht-camtap.sock (reconnect attempts are
 //    rate-limited to one per second). All sends are non-blocking; if the daemon is slow, notices are dropped.
 //  - The only extra calls it makes are read-only: VIDIOC_G_FMT, and VIDIOC_EXPBUF for buffers XRService allocated
-//    in the driver (MMAP), once per buffer per connection.
+//    in the driver (MMAP), once per buffer per connection; fstat of the dma-bufs XRService queued (DMABUF), and
+//    readlink of /proc/self/fd to check one is still a dma-buf before it's sent.
+//  - The only file it writes is its own marker, /run/user/<uid>/fht-camtap.loaded (and one line there on the first
+//    refused buffer, below).
 //  - FHT_CAMTAP=0 in the environment disables it completely.
 //
 // Nothing is kept per fd: everything a frame needs comes with the VIDIOC_DQBUF that delivers it (the buffer's index,
@@ -41,14 +44,22 @@ namespace {
 using ioctl_fn = int (*)(int, unsigned long, ...);
 ioctl_fn real_ioctl = nullptr;
 bool active = false;  // true only inside XRService
+bool test_memfd = false;  // tests/camtap: the fake XRService's "dma-bufs" are memfds (FHT_CAMTAP_TEST=1)
 
 constexpr unsigned kMaxNodes = 256;  // /dev/video0..255: the kernel's limit on V4L2 video nodes
 constexpr unsigned kMaxBufs = 32;
 
+// One dma-buf, as far as fstat tells them apart (the device too: inode numbers are only unique per filesystem).
+struct BufId {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    bool operator==(const BufId& o) const { return dev == o.dev && ino == o.ino; }
+};
+
 // What the daemon has of one buffer on this connection.
 struct Sent {
-    uint32_t generation = 0;  // g_generation when it was sent; 0 = never
-    ino_t dmabuf = 0;         // dma-buf queued by XRService (DMABUF memory): resent if XRService queues another
+    uint32_t generation = 0;     // g_generation when it was sent; 0 = never
+    BufId dmabuf[kMaxPlanes];    // per plane, the dma-buf XRService queued (DMABUF memory): resent if it queues another
 };
 
 std::mutex g_mutex;
@@ -65,6 +76,8 @@ __attribute__((constructor)) void init() {
     real_ioctl = reinterpret_cast<ioctl_fn>(dlsym(RTLD_NEXT, "ioctl"));
     const char* env = getenv("FHT_CAMTAP");
     if (env && env[0] == '0') return;
+    const char* test = getenv("FHT_CAMTAP_TEST");
+    test_memfd = test && test[0] == '1';
     char comm[32] = {};
     int f = open("/proc/self/comm", O_RDONLY | O_CLOEXEC);
     if (f >= 0) {
@@ -141,18 +154,61 @@ bool send_msg(const void* msg, size_t len, const int* fds, int nfds) {
     return false;
 }
 
+// DMABUF memory: at VIDIOC_DQBUF the kernel reports the fd number XRService queued the buffer with. If XRService has
+// closed that fd since (the kernel keeps its own reference to the buffer, so it may), the number now names whatever
+// it opened next, and passing that on would hand the daemon some other file. So before a buffer is sent, its fd must
+// still be a dma-buf at least as big as the plane. All read-only: readlink of /proc/self/fd and fstat.
+// The first refusal is noted in the marker file (/run/user/<uid>/fht-camtap.loaded), so a check script can say why.
+void note_refusal(const char* target, uint64_t size, uint32_t length) {
+    static bool noted = false;
+    if (noted) return;
+    noted = true;
+    char path[96], line[192];
+    snprintf(path, sizeof(path), "/run/user/%u/fht-camtap.loaded", (unsigned)getuid());
+    int m = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (m < 0) return;
+    int n = snprintf(line, sizeof(line), "refused a buffer: fd is \"%s\", %llu bytes for a %u-byte plane\n", target,
+                     (unsigned long long)size, length);
+    if (write(m, line, n) < 0) {}
+    close(m);
+}
+
+bool is_dmabuf(int fd, uint32_t length) {
+    char link[64], target[64] = {};
+    snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
+    if (readlink(link, target, sizeof(target) - 1) <= 0) return false;
+    // "/dmabuf:<name>" (the dma-buf filesystem's own names, Linux 5.x+), "anon_inode:dmabuf" (older kernels)
+    bool ok = strncmp(target, "/dmabuf:", 8) == 0 || strncmp(target, "anon_inode:dmabuf", 17) == 0 ||
+              (test_memfd && strncmp(target, "/memfd:", 7) == 0);
+    struct stat st{};
+    if (!ok || fstat(fd, &st) != 0 || (st.st_size > 0 && static_cast<uint64_t>(st.st_size) < length)) {
+        note_refusal(target, st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0, length);
+        return false;
+    }
+    return true;  // (its size checked where the kernel reports one)
+}
+
 // Make sure the daemon has the buffer `b` (just dequeued from `fd`, camera `node`). False if it couldn't be sent.
 bool send_buffer(int fd, int node, const v4l2_buffer& b) {
     const bool mp = b.type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     Sent& sent = g_sent[node][b.index];
-    // DMABUF: the kernel hands back the dma-buf fd XRService queued (still XRService's own fd, open right now).
-    ino_t dmabuf = 0;
+    uint32_t np = mp ? b.length : 1;  // planes in this buffer
+    if (np > kMaxPlanes) np = kMaxPlanes;
+    // DMABUF: which dma-buf each plane is (cheap: one fstat per plane per frame); unchanged since it was sent = done.
+    BufId ids[kMaxPlanes];
     if (b.memory == V4L2_MEMORY_DMABUF) {
-        struct stat st;
-        if (fstat(mp ? b.m.planes[0].m.fd : b.m.fd, &st) != 0) return false;
-        dmabuf = st.st_ino;
+        for (uint32_t p = 0; p < np; ++p) {
+            struct stat st;
+            if (fstat(mp ? b.m.planes[p].m.fd : b.m.fd, &st) != 0) return false;
+            ids[p] = BufId{st.st_dev, st.st_ino};
+        }
     }
-    if (sent.generation == g_generation && sent.dmabuf == dmabuf) return true;
+    bool same = sent.generation == g_generation;
+    for (uint32_t p = 0; p < kMaxPlanes && same; ++p) same = sent.dmabuf[p] == ids[p];
+    if (same) return true;
+    if (b.memory == V4L2_MEMORY_DMABUF)
+        for (uint32_t p = 0; p < np; ++p)
+            if (!is_dmabuf(mp ? b.m.planes[p].m.fd : b.m.fd, mp ? b.m.planes[p].length : b.length)) return false;
 
     v4l2_format f{};
     f.type = b.type;
@@ -162,21 +218,18 @@ bool send_buffer(int fd, int node, const v4l2_buffer& b) {
     m.type = kBuffer;
     m.node = static_cast<uint32_t>(node);
     m.index = b.index;
-    uint32_t np = 1;
     if (mp) {
         m.width = f.fmt.pix_mp.width;
         m.height = f.fmt.pix_mp.height;
         m.pixelformat = f.fmt.pix_mp.pixelformat;
         for (uint32_t p = 0; p < kMaxPlanes && p < VIDEO_MAX_PLANES; ++p)
             m.bytesperline[p] = f.fmt.pix_mp.plane_fmt[p].bytesperline;
-        np = b.length;  // planes in this buffer
     } else {
         m.width = f.fmt.pix.width;
         m.height = f.fmt.pix.height;
         m.pixelformat = f.fmt.pix.pixelformat;
         m.bytesperline[0] = f.fmt.pix.bytesperline;
     }
-    if (np > kMaxPlanes) np = kMaxPlanes;
 
     int fds[kMaxPlanes] = {-1, -1, -1, -1};
     int exported[kMaxPlanes] = {-1, -1, -1, -1};
@@ -201,7 +254,10 @@ bool send_buffer(int fd, int node, const v4l2_buffer& b) {
     bool ok = n > 0 && send_msg(&m, sizeof(m), fds, n);
     for (int d : exported)
         if (d >= 0) close(d);  // the daemon has its own copy now
-    if (ok) sent = Sent{g_generation, dmabuf};
+    if (ok) {
+        sent.generation = g_generation;
+        for (uint32_t p = 0; p < kMaxPlanes; ++p) sent.dmabuf[p] = ids[p];
+    }
     return ok;
 }
 

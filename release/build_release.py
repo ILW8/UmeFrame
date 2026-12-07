@@ -4,7 +4,7 @@
   python3 release/build_release.py --version v0.1.0 --frame-bundle dist/fht-frame.tar.gz \\
       --uv-windows uv.exe --uv-linux uv --pc-driver-windows build-win/fht --pc-driver-linux build-pc/fht --out dist
 
-Each download: install.bat / install.sh, README.txt, bin/uv(.exe), app/ (fht_install.py, VERSION, requirements.txt,
+Each download: install.bat / install.sh, uninstall.bat / uninstall.sh, README.txt, bin/uv(.exe), app/ (fht_install.py, VERSION, requirements.txt,
 frame/fht-frame.tar.gz + frame_install.sh, pc/fht = that PC's SteamVR driver folder + pc/driver.example.txt,
 tools/extract_lab_hands.py, model_tools/ = docs/meta_runtime/tools, umetrack_tools/ = the UmeTrack build scripts).
 Nothing of Meta's or of any game is included: both sets of models are built on the user's PC.
@@ -28,7 +28,8 @@ def tree(stage, version, bundle, uv, win, pc_driver):
     app = os.path.join(top, 'app')
     os.makedirs(os.path.join(app, 'frame')); os.makedirs(os.path.join(top, 'bin'))
     rel = os.path.join(REPO, 'release')
-    shutil.copy(os.path.join(rel, 'install.bat' if win else 'install.sh'), top)
+    for n in (('install.bat', 'uninstall.bat') if win else ('install.sh', 'uninstall.sh')):
+        shutil.copy(os.path.join(rel, n), top)
     shutil.copy(os.path.join(rel, 'README.txt'), top)
     shutil.copy(os.path.join(REPO, 'LICENSE'), top)
     shutil.copy(uv, os.path.join(top, 'bin', 'uv.exe' if win else 'uv'))
@@ -80,7 +81,7 @@ def main():
             print('wrote', out)
         if a.uv_linux:
             top = tree(stage, a.version, a.frame_bundle, a.uv_linux, False, a.pc_driver_linux)
-            for p in (os.path.join(top, 'install.sh'), os.path.join(top, 'bin', 'uv')):
+            for p in (os.path.join(top, 'install.sh'), os.path.join(top, 'uninstall.sh'), os.path.join(top, 'bin', 'uv')):
                 os.chmod(p, os.stat(p).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             out = os.path.join(a.out, os.path.basename(top) + '.tar.gz')
             with tarfile.open(out, 'w:gz') as t:

@@ -39,6 +39,7 @@ struct BackendInput {
     Pose head;                        // HMD pose at the frames' timestamp, tracking space (world from head)
     bool head_valid = false;          // false: no head poses (head is identity; work head-relative)
     uint8_t paused = 0;               // bit 0 left, bit 1 right: holding a controller, so don't track or look for it
+    uint8_t held = 0;                 // the same, including a controller resting in the hand (paused or not)
     // Positions (tracking space, like head) of the controllers in paused hands, when known: finds there are the
     // hand holding it, often labeled as the other side.
     uint8_t controller_valid = 0;

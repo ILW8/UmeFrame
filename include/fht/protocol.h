@@ -8,8 +8,14 @@
 namespace fht::wire {
 
 constexpr uint32_t kMagic = 0x31544846;  // "FHT1"
-constexpr uint16_t kVersion = 2;  // 2: Hand.gestures
+constexpr uint16_t kVersion = 2;  // 2: Hand.gestures. The layout below (Packet), as sent raw by older senders.
+// What goes on the network since 2026-12-07 is the compact form of the same Packet (version 3, under one network
+// packet; see output/packet.h): the raw one was 1802 bytes, so every update was split in two on the network and
+// lost whole if either half was (over Wi-Fi with Steam Link streaming, about 2 in 3 at 90 a second). Receivers read
+// both.
+constexpr uint16_t kCompactVersion = 3;
 constexpr uint16_t kDefaultPort = 27870;
+constexpr int kHandJoints = 26;
 
 enum Buttons : uint8_t {
     kIndexPinch = 1 << 0,
@@ -71,7 +77,7 @@ struct Hand {
     float pinch[4];    // index, middle, ring, pinky strength 0-1
     float grip;        // 0-1 (fist)
     Pose aim;          // laser pointer: position = origin, -Z = direction
-    Joint joints[26];  // OpenXR XR_EXT_hand_tracking order
+    Joint joints[kHandJoints];  // OpenXR XR_EXT_hand_tracking order
     uint8_t gestures;  // Gestures bits
 };
 

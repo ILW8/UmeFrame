@@ -96,7 +96,11 @@ inline bool pin_thread(const std::vector<int>& cpus) {
 inline long cpu_capacity(int cpu) {
     return static_cast<long>(read_sys_num("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cpu_capacity", -1));
 }
+
+// The core the calling thread is on right now (-1 unknown).
+inline int current_cpu() { return sched_getcpu(); }
 #else
+inline int current_cpu() { return -1; }
 inline std::vector<int> thread_cpus() { return {}; }
 inline bool pin_thread(const std::vector<int>&) { return false; }
 inline long cpu_capacity(int) { return -1; }
@@ -106,6 +110,16 @@ inline long cpu_capacity(int) { return -1; }
 inline const std::vector<int>& process_cpus() {
     static const std::vector<int> cpus = thread_cpus();
     return cpus;
+}
+
+// A slow core: not among the fastest of the cores the tracker was started with (the Frame: cpu0-1). Unknown = no.
+inline bool is_slow_cpu(int cpu) {
+    static const std::vector<int> fast = [] {
+        std::vector<std::pair<int, long>> cap;
+        for (int c : process_cpus()) cap.push_back({c, cpu_capacity(c)});
+        return fastest_cpus(cap);
+    }();
+    return cpu >= 0 && !fast.empty() && std::find(fast.begin(), fast.end(), cpu) == fast.end();
 }
 
 // Background work (hand search): back on every core the tracker was started with.

@@ -44,10 +44,21 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 }  // namespace
 
-bool HandModels::load(const std::string& dir, bool lite, int threads, std::string& error) {
-    if (!detector_.load(dir + (lite ? "/palm_detection_lite.onnx" : "/hand_detector.onnx"), threads, error)) return false;
-    if (!landmarker_.load(dir + (lite ? "/hand_landmark_lite.onnx" : "/hand_landmarks_detector.onnx"), threads, error))
-        return false;
+bool HandModels::load(const std::string& dir, bool lite, int threads, std::string& error, const std::string& engine) {
+    const std::string det = dir + (lite ? "/palm_detection_lite" : "/hand_detector");
+    const std::string lm = dir + (lite ? "/hand_landmark_lite" : "/hand_landmarks_detector");
+    ncnn_ = false;
+    if (engine == "onnx") {
+        engine_note_ = "ONNX Runtime (mediapipe_engine = onnx)";
+    } else {
+        std::string e;
+        ncnn_ = detector_ncnn_.load(det, threads, e) && landmarker_ncnn_.load(lm, threads, e);
+        engine_note_ = ncnn_ ? "ncnn" : "ONNX Runtime (" + e + ")";
+    }
+    if (!ncnn_) {
+        if (!detector_.load(det + ".onnx", threads, error)) return false;
+        if (!landmarker_.load(lm + ".onnx", threads, error)) return false;
+    }
     det_in_ = {"input_1", {1, kDetSize, kDetSize, 3}, std::vector<float>(kDetSize * kDetSize * 3)};
     det_out_[0].name = "Identity";
     det_out_[1].name = "Identity_1";
@@ -88,7 +99,7 @@ std::vector<Palm> HandModels::detect_palms(const Image& img, int quarter_turns, 
     std::vector<Tensor*> outs = {&det_out_[0], &det_out_[1]};
     std::string err;
     std::vector<Palm> found;
-    if (!detector_.run({&det_in_}, outs, err)) return found;
+    if (!(ncnn_ ? detector_ncnn_.run(det_in_, outs, err) : detector_.run({&det_in_}, outs, err))) return found;
     const float* raw = det_out_[0].data.data();
     const float* sc = det_out_[1].data.data();
     auto map = [&](float nx, float ny, float& x, float& y) {  // normalized detector coords -> image pixels
@@ -133,7 +144,9 @@ HandLandmarks HandModels::landmarks(const Image& img, const HandRect& r, int slo
     warp_to_tensor(img, M, kLmSize, lm_in.data.data());
     std::vector<Tensor*> outs = {&lm_out[0], &lm_out[1], &lm_out[2], &lm_out[3]};
     std::string err;
-    if (!landmarker_.run({&lm_in}, outs, err) || lm_out[0].data.size() < 63 || lm_out[3].data.size() < 63) return out;
+    if (!(ncnn_ ? landmarker_ncnn_.run(lm_in, outs, err) : landmarker_.run({&lm_in}, outs, err)) ||
+        lm_out[0].data.size() < 63 || lm_out[3].data.size() < 63 || lm_out[1].data.empty() || lm_out[2].data.empty())
+        return out;
     out.presence = lm_out[1].data[0];
     out.right_score = lm_out[2].data[0];
     for (int j = 0; j < kLandmarks; ++j) {

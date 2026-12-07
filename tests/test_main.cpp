@@ -462,6 +462,30 @@ static void test_packet() {
     HandState back = to_hand_state(q.hands[0]);
     CHECK(distance(back.pos(Joint::IndexTip), l.hand.pos(Joint::IndexTip)) < 1e-6f);
     CHECK(!read_packet(&p, sizeof(p) - 1, q));
+    // The compact form (what's sent since 2026-12-07): one network packet, joints within 0.02 mm, rotations within
+    // ~0.01 deg, aim and palm exact.
+    uint8_t buf[kWireBytes];
+    int n = encode_packet(p, buf);
+    CHECK(n == kWireBytes && n + 28 <= 1472);
+    wire::Packet c;
+    CHECK(read_packet(buf, n, c));
+    CHECK(c.sequence == 42 && c.timestamp_ns == 123 && c.flags == p.flags && c.hands[0].tracked && !c.hands[1].tracked);
+    CHECK(c.hands[0].buttons == p.hands[0].buttons && c.hands[0].side == 0 && c.hands[1].side == 1);
+    CHECK(std::fabs(c.hands[0].pinch[0] - 0.5f) < 0.003f);
+    HandState cb = to_hand_state(c.hands[0]);
+    float worst_mm = 0, worst_q = 0;
+    for (int j = 0; j < kJointCount; ++j) {
+        worst_mm = std::max(worst_mm, distance(cb.joints[j].pose.position, l.hand.joints[j].pose.position) * 1000.0f);
+        Quat d = cb.joints[j].pose.orientation * conjugate(l.hand.joints[j].pose.orientation);
+        float deg = 2.0f * std::asin(std::min(1.0f, std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z))) * 57.2958f;
+        worst_q = std::max(worst_q, deg);
+        CHECK(std::fabs(cb.joints[j].radius - l.hand.joints[j].radius) < 0.00001f);
+    }
+    CHECK(worst_mm < 0.02f);
+    CHECK(worst_q < 0.02f);  // degrees
+    CHECK(c.hands[0].aim.px == p.hands[0].aim.px && c.hands[0].joints[0].pose.pz == p.hands[0].joints[0].pose.pz);
+    buf[4] = 9;  // another version
+    CHECK(!read_packet(buf, n, c));
     p.magic = 0;
     CHECK(!read_packet(&p, sizeof(p), q));
 }
@@ -1241,6 +1265,39 @@ static void test_exposure_sorting() {
         ExpoRun on = run_exposure(c, 50, 25, none, 80, 4, 1, &t);
         CHECK(on.scene_dark == 0 && on.dark_bright == 0 && on.scene_bright == 49);
     }
+    {  // Fast camera mode (XRService SLAM-only, 2026-12-07): even 11.1 ms, one brightness. Steady after 12 even gaps,
+       // then every frame is a scene frame, dropped frames included; dark frames coming back end it at once.
+        ExposureClassifier c;
+        int64_t t = 1'000'000'000;
+        int sc = 0, dk = 0, late_dark = 0;
+        for (int i = 0; i < 300; ++i, t += 11'111'111) {
+            if (i % 37 == 20 || i == 150 || i == 151) continue;  // drops, two in a row once
+            FrameKind k = c.classify(0, t, 70.0f + (i % 5));
+            sc += k == FrameKind::Scene;
+            dk += k == FrameKind::Dark;
+            if (i > 20 && k != FrameKind::Scene) ++late_dark;
+        }
+        CHECK(c.steady(0));
+        CHECK(late_dark == 0);
+        CHECK(sc > 270);
+        CHECK(c.swaps() == 0);
+        // The controllers' frames come back: the first contrast call ends steady and the pairs sort as before.
+        ExpoRun r = run_exposure(c, 50, 1 << 30, none, 80, 4, 2, &t);
+        CHECK(!c.steady(0));
+        CHECK(r.scene_dark == 0 && r.dark_bright == 0 && r.scene_bright >= 48);
+        // 45 Hz (22.2 ms) is steady too.
+        ExposureClassifier h;
+        int hs = 0;
+        for (int i = 0; i < 60; ++i) hs += h.classify(0, i * 22'222'222LL, 60.0f) == FrameKind::Scene;
+        CHECK(h.steady(0) && hs == 59);
+    }
+    {  // Pairs in a dark room (no contrast, uneven gaps) never turn steady: still one scene frame per pair.
+        ExposureClassifier c;
+        int64_t t = 1'000'000'000;
+        ExpoRun off = run_exposure(c, 200, 1 << 30, none, 4, 3, 0, &t);
+        CHECK(!c.steady(0));
+        CHECK(off.scene_bright + off.scene_dark <= 201 && off.dark_bright + off.dark_dark >= 190);
+    }
     {  // A camera's clock jumping back (re-aligned after sleep) doesn't matter to brightness.
         ExposureClassifier c;
         int64_t t = 6'000'000'000;
@@ -1425,7 +1482,7 @@ static void test_head_history() {
 static void test_controller_handover() {
     using namespace std::chrono_literals;
     auto t = HandoverClock::time_point{} + 100s;
-    HeldDetector d;  // defaults: 0.15 m, 0.1 m/s, 1.5 s release, rests 2 mm / 1 deg for 1.5 s
+    HeldDetector d;  // defaults: 0.15 m, 0.1 m/s, 1.5 s release, rests 2 mm / 1 deg for 0.4 s
     Vec3 ctl{0, 1, 0}, still{}, fast{0.5f, 0, 0};
     CHECK(!d.update(t, true, ctl, still, true, Vec3{0.5f, 1, 0}));        // palm far from the controller
     CHECK(d.update(t, true, ctl, still, true, Vec3{0.05f, 1, 0}));        // palm on it: held
@@ -1436,19 +1493,27 @@ static void test_controller_handover() {
     for (int i = 1; i <= 30; ++i)
         CHECK(d.update(t + 4s + i * 100ms, true, Vec3{0.003f * (i % 2), 1, 0}, still, false, {}));
     // ...and once it lies still it isn't released on that alone (held very still while aiming, a tester's game
-    // flipped to the hands, 2026-12-01): the tracker looks for the hand (from 0.75 s of rest), and with no hand seen
-    // it's put down after 4 s of rest.
+    // flipped to the hands, 2026-12-01): the tracker looks for the hand (from 0.4 s of rest). With no hand seen it
+    // stays held (a hand around a controller is rarely found: Portal 2, 2026-12-06), unless rest_no_hand_ms is set.
     // (Updated every 100 ms, as the driver does.)
     auto run = [&](HeldDetector& h, std::chrono::milliseconds from, std::chrono::milliseconds to, bool seen, Vec3 palm) {
         bool held = false;
         for (auto at = from; at <= to; at += 100ms) held = h.update(t + at, true, ctl, still, seen, palm);
         return held;
     };
-    CHECK(run(d, 7100ms, 7600ms, false, {}) && !d.looking());
-    CHECK(run(d, 7700ms, 9s, false, {}) && d.looking());
-    CHECK(run(d, 9100ms, 10900ms, false, {}));
-    CHECK(!run(d, 11s, 11100ms, false, {}));
-    CHECK(!d.update(t + 16s, false, ctl, fast, true, ctl));                // no controller: never held
+    CHECK(run(d, 7100ms, 7300ms, false, {}) && !d.looking());
+    CHECK(run(d, 7400ms, 9s, false, {}) && d.looking());
+    CHECK(run(d, 9100ms, 30s, false, {}));  // held still for 23 s, hand never seen: still held
+    {
+        HeldSettings hs;
+        hs.rest_no_hand_ms = 4000;
+        HeldDetector o;
+        o.set(hs);
+        CHECK(o.update(t, true, ctl, still, true, Vec3{0.05f, 1, 0}));
+        CHECK(run(o, 100ms, 3900ms, false, {}));     // rest_no_hand_ms = 4000: held through 4 s of rest...
+        CHECK(!run(o, 4000ms, 4300ms, false, {}));   // ...then put down with no hand seen
+    }
+    CHECK(!d.update(t + 33s, false, ctl, fast, true, ctl));                // no controller: never held
     // Resting and looking: the hand found at the controller keeps it held; found away from it, put down.
     HeldDetector r;
     CHECK(r.update(t, true, ctl, still, true, Vec3{0.05f, 1, 0}));
@@ -1456,6 +1521,7 @@ static void test_controller_handover() {
     CHECK(run(r, 2100ms, 12s, true, Vec3{0.05f, 1, 0}));  // still holding it, very still, for 10 s
     CHECK(run(r, 12100ms, 12300ms, true, Vec3{0.5f, 1, 0}));  // hand seen away...
     CHECK(!run(r, 12400ms, 12500ms, true, Vec3{0.5f, 1, 0}));  // ...for 0.3 s: put down
+    CHECK(std::strncmp(r.why(), "the hand was seen away from it, after 12.", 41) == 0);  // logged with the rest time
     // A held controller in use stays held with a hand seen elsewhere (a false find, the other hand): a tester's
     // held controller flipped to "put down" 13 times in 3 minutes on that (2026-11-30).
     HeldDetector e;
