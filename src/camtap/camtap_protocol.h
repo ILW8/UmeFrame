@@ -34,14 +34,17 @@ struct FrameMsg {
 };
 
 // Real row stride of plane 0. The Frame's full VFEs (video0-5) write 128-byte aligned rows (1056 -> 1152) while
-// the node reports bytesperline = width for NV12. A single-plane NV12/NV21 buffer is (stride * height * 3/2) bytes,
-// so the stride can be recovered from the buffer length. Other formats trust bytesperline.
+// the node reports bytesperline = width for NV12. Plane 0 of an NV12/NV21 buffer holds Y and UV together
+// (stride * height * 3/2 bytes), so the stride can be recovered from its length. That holds with or without the
+// second plane some XRService builds add (frame metadata, not UV): a tester's headset (2026-12-07) delivered NV12 with
+// 2 planes and 1152-byte rows, and reading it at 1056 left the tracker with striped pictures and no hands.
+// Other formats trust bytesperline.
 inline uint32_t luma_stride(const BufferMsg& b) {
     uint32_t bpl = b.bytesperline[0] ? b.bytesperline[0] : b.width;
     bool nv = b.pixelformat == 0x3231564e /* NV12 */ || b.pixelformat == 0x3132564e /* NV21 */;
-    if (nv && b.num_planes == 1 && b.height) {
-        uint64_t rows = (uint64_t)b.height * 3 / 2;
-        if (b.length[0] % rows == 0 && b.length[0] / rows > bpl) bpl = (uint32_t)(b.length[0] / rows);
+    if (nv && b.num_planes >= 1 && b.height && b.length[0]) {
+        uint64_t len = b.length[0], rows = (uint64_t)b.height * 3 / 2;
+        if (len % rows == 0 && len / rows > bpl) bpl = (uint32_t)(len / rows);
     }
     return bpl;
 }

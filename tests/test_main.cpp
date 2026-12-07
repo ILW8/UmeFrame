@@ -19,6 +19,7 @@
 #include "common/camera_model.h"
 #include "common/frame_calibration.h"
 #include "common/json.h"
+#include "camtap/camtap_protocol.h"
 #include "daemon/frame_sets.h"
 #include "daemon/head_feed.h"
 #include "daemon/media_topology.h"
@@ -1893,6 +1894,21 @@ static void test_local_ipv4() {
     for (uint32_t ip : UdpSocket::local_ipv4()) CHECK((ip >> 24) != 127);
 }
 
+// NV12 lower cameras: rows are 1152 bytes though bytesperline says 1056, with or without a metadata plane.
+static void test_camtap_stride() {
+    camtap::BufferMsg b{};
+    b.width = 1056; b.height = 1024; b.pixelformat = 0x3231564e; b.bytesperline[0] = 1056;
+    b.num_planes = 2; b.length[0] = 1769472; b.length[1] = 151552;
+    CHECK(camtap::luma_stride(b) == 1152);
+    b.num_planes = 1;
+    CHECK(camtap::luma_stride(b) == 1152);
+    b.length[0] = 1056 * 1024 * 3 / 2;
+    CHECK(camtap::luma_stride(b) == 1056);
+    b.pixelformat = 0x59455247;  // GREY trusts bytesperline
+    b.length[0] = 1769472;
+    CHECK(camtap::luma_stride(b) == 1056);
+}
+
 int main() {
     test_local_ipv4();
     test_conf_file();
@@ -1943,6 +1959,7 @@ int main() {
     test_hand_skin();
     test_hand_model_glb();
     test_hand_rig();
+    test_camtap_stride();
     if (g_failed) {
         std::printf("%d check(s) failed\n", g_failed);
         return 1;
