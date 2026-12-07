@@ -9,11 +9,13 @@ patching XRService's code.
 `libfht_camtap.so` is loaded into SteamVR's processes with `LD_PRELOAD` (a systemd drop-in for `steamvr.service`).
 
 - It **only activates inside XRService**; everywhere else it does nothing.
-- It wraps `ioctl()` and only **watches** the standard V4L2 camera calls: format, buffer setup and "frame ready"
-  (`VIDIOC_DQBUF`). The real call always runs first; its result, arguments and `errno` are passed back untouched.
+- It wraps `ioctl()` and only **watches** the standard V4L2 camera calls: "frame ready" (`VIDIOC_DQBUF`) and buffer
+  setup (`VIDIOC_REQBUFS` / `VIDIOC_STREAMOFF`). The real call always runs first; its result, arguments and `errno`
+  are passed back untouched. It keeps nothing per file descriptor, only which buffers of each camera it has shared.
 - When a frame is ready and our daemon is listening on `/run/user/<uid>/fht-camtap.sock`, it shares that camera
-  buffer with the daemon **without copying** (the buffer's dma-buf fd is sent once per connection; then a ~40-byte
-  notice per frame). Extra calls it makes: `VIDIOC_QUERYBUF` / `VIDIOC_EXPBUF`, once per buffer per connection.
+  buffer with the daemon **without copying** (the buffer's dma-buf fd is sent once per connection, again if XRService
+  swaps in another buffer; then a ~40-byte notice per frame). Extra calls it makes, both read-only: `VIDIOC_G_FMT`,
+  and `VIDIOC_EXPBUF` for buffers the driver allocated, once per buffer per connection.
 - No daemon listening: it tries to connect at most once a second and otherwise does nothing.
 - It doesn't depend on XRService's version: it hooks the Linux camera interface, not Valve's code.
 - When loaded into XRService it writes `/run/user/<uid>/fht-camtap.loaded` (XRService's pid).
