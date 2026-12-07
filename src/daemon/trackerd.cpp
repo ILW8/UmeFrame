@@ -27,6 +27,7 @@
 #include "common/config.h"
 #include "common/frame_calibration.h"
 #include "common/pacing.h"
+#include "common/cpu_place.h"
 #include "common/cpu_watch.h"
 #include "common/udp.h"
 #include "daemon/camtap_source.h"
@@ -324,6 +325,8 @@ int main(int argc, char** argv) {
     CpuWatch cpu_watch;   // under pace_m: core and clock of each tracking frame
     BatteryWatch battery;
     std::thread worker([&] {
+        // Tracking on the fast cores (tracker_cpus); the model's threads, made when the backend starts, stay with it.
+        log("tracking runs on %s", place_tracking_thread(cfg.get_string("tracker_cpus", "auto")).c_str());
         HandProcessor proc[2] = {HandProcessor(Side::Left), HandProcessor(Side::Right)};
         proc[0].configure(cfg);
         proc[1].configure(cfg);
@@ -769,8 +772,9 @@ int main(int argc, char** argv) {
     Clock::time_point ready_at{};  // when the backend started (the settings check waits for it to read its own)
     // Settings read only when the backend starts: changing them live does nothing until the tracker restarts.
     const char* restart_keys[] = {"backend", "umetrack_model", "umetrack_emm", "umetrack_threads", "umetrack_hand_scale",
-                                 "umetrack_thumb_scale", "umetrack_emm_third_rate"};
-    constexpr int kRestartKeys = 7;
+                                 "umetrack_thumb_scale", "umetrack_emm_third_rate", "tracker_cpus", "umetrack_backbone",
+                                 "umetrack_backbone_check"};
+    constexpr int kRestartKeys = 10;
     std::string restart_vals[kRestartKeys];
     for (int i = 0; i < kRestartKeys; ++i) restart_vals[i] = cfg.get_string(restart_keys[i], "");
     bool was_connected = false;

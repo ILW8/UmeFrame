@@ -9,6 +9,7 @@
 
 #include "common/udp.h"
 #include "common/config.h"
+#include "common/cpu_place.h"
 #include "common/synthetic_hand.h"
 #include "gestures/gestures.h"
 #include "gestures/powered_one_euro.h"
@@ -969,6 +970,19 @@ static void test_media_walk() {
     CHECK(sensor_role("og0ve10 5-0060") == "upper_left");
 }
 
+static void test_cpu_place() {
+    // The Frame: SteamOS starts user programs on cpu0-4; 0-1 are little cores (capacity 216), 2-4 big (855).
+    CHECK((fastest_cpus({{0, 216}, {1, 216}, {2, 855}, {3, 855}, {4, 855}}) == std::vector<int>{2, 3, 4}));
+    CHECK((fastest_cpus({{2, 855}, {5, 803}, {7, 1024}}) == std::vector<int>{2, 5, 7}));  // 803 is within 3/4 of 1024
+    CHECK((fastest_cpus({{0, 216}, {1, -1}, {2, 855}}) == std::vector<int>{0, 1, 2}));   // unknown: don't guess
+    CHECK((parse_cpu_list("2-4,7") == std::vector<int>{2, 3, 4, 7}));
+    CHECK((parse_cpu_list(" 7, 2-3 ") == std::vector<int>{2, 3, 7}));
+    CHECK(parse_cpu_list("auto").empty());
+    CHECK(parse_cpu_list("4-2").empty());
+    CHECK(parse_cpu_list("2,").empty());
+    CHECK(format_cpu_list({0, 2, 3, 4, 7}) == "0,2-4,7");
+}
+
 static void test_json() {
     json::Value v;
     std::string err;
@@ -1847,6 +1861,7 @@ int main() {
     test_frame_sets();
     test_media_walk();
     test_json();
+    test_cpu_place();
     test_kb4();
     test_frame_calibration();
     test_mediapipe_fusion();

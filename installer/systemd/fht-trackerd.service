@@ -6,7 +6,7 @@ After=steamvr.service
 ExecStart=%h/.local/share/frame-hand-tracking/bin/fht-trackerd
 Restart=on-failure
 RestartSec=3
-# Inference runs on the efficiency/performance cores, not the prime core SteamVR uses (tuned later).
+# Tracking keeps to the fastest cores SteamOS gives user programs (tracker_cpus in handtracking.conf).
 Nice=5
 
 [Install]

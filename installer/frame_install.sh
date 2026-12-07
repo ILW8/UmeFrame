@@ -90,6 +90,7 @@ camtap_off() {
 # ---- ONNX Runtime (runs the MediaPipe and UmeTrack models), downloaded on the Frame (never shipped in our repo).
 ORT_VERSION=1.23.1
 ORT_DIR="$ROOT/onnxruntime"
+NCNN_DIR="$ROOT/ncnn"   # ncnn (BSD-3): the tracking network's image backbone (umetrack_backbone), installer/build_ncnn.sh
 MODELS_DIR="$ROOT/models"
 NUGET_SHA256=e04551ecddfd42e1922c8cb916f5faf2c229ae5edfe2fe883cc1193c52e16a28
 
@@ -177,6 +178,7 @@ install|install-prebuilt)
         [ "$(uname -m)" = aarch64 ] || say "Note: this bundle is for the Frame (aarch64), this machine is $(uname -m)"
         rm -rf "$SRC"; mkdir -p "$SRC"; cp -r "$B/src/." "$SRC/"
         if [ -d "$B/onnxruntime/lib" ]; then rm -rf "$ORT_DIR"; mkdir -p "$ORT_DIR"; cp -r "$B/onnxruntime/lib" "$ORT_DIR/"; fi
+        if [ -d "$B/ncnn" ]; then rm -rf "$NCNN_DIR"; cp -r "$B/ncnn" "$NCNN_DIR"; fi  # ncnn2int8 (the library is built in)
         BUILD="$B/build"
         if [ -d "$B/licenses" ]; then rm -rf "$ROOT/licenses"; mkdir -p "$ROOT"; cp -r "$B/licenses" "$ROOT/"; fi
         say "Release $(cat "$B/VERSION" 2>/dev/null || echo '?')"
@@ -185,6 +187,9 @@ install|install-prebuilt)
         say "Unpacking source to $SRC"
         rm -rf "$SRC"; mkdir -p "$SRC"; tar --warning=no-unknown-keyword -xzf "$tarball" -C "$SRC"  # no notes about Windows tar's file flags
         fetch_onnxruntime
+        # Without ncnn the tracker still works: it runs the whole network in ONNX Runtime.
+        say "ncnn: $NCNN_DIR (built once per ncnn version, ~3 minutes)"
+        bash "$SRC/installer/build_ncnn.sh" "$NCNN_DIR" || say "Couldn't build ncnn: the tracker will run the whole network in ONNX Runtime"
     fi
     mkdir -p "$MODELS_DIR"
     if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
@@ -209,8 +214,9 @@ install|install-prebuilt)
     if [ -n "$meta_tar" ]; then  # Meta's models, built on the PC from firmware the user chose (private: Meta's weights)
         mkdir -p "$MODELS_DIR/umetrack"
         tar -xzf "$meta_tar" -C "$MODELS_DIR/umetrack" || die "Couldn't unpack $meta_tar"
-        chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/det_v81*.onnx "$MODELS_DIR"/umetrack/mg_v32*.onnx \
-            "$MODELS_DIR"/umetrack/emm_v1*.onnx 2>/dev/null || true
+        chmod 600 "$MODELS_DIR"/umetrack/fwdpe_*.onnx "$MODELS_DIR"/umetrack/fwdpe_backbone.* "$MODELS_DIR"/umetrack/det_v81*.onnx \
+            "$MODELS_DIR"/umetrack/det_v81_backbone.* "$MODELS_DIR"/umetrack/mg_v32*.onnx "$MODELS_DIR"/umetrack/emm_v1*.onnx \
+            2>/dev/null || true
         rm -f "$meta_tar"
         say "Meta's models installed in $MODELS_DIR/umetrack"
     fi
@@ -228,7 +234,7 @@ install|install-prebuilt)
     # passed, so an older choice left in the build's CMake cache doesn't stick.
     hdr_arg=(-DOPENVR_INCLUDE_DIR=)
     grep -q CreatePoseComponent "$HEADERS/openvr_driver.h" 2>/dev/null && hdr_arg=(-DOPENVR_INCLUDE_DIR="$HEADERS")
-    cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR="$ORT_DIR" "${hdr_arg[@]}" | grep -i "model backends" || true
+    cmake -S "$SRC" -B "$BUILD" -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR="$ORT_DIR" -DFHT_NCNN_DIR="$NCNN_DIR" "${hdr_arg[@]}" | grep -i "model backends" || true
     # A failed build must stop here: otherwise the previous programs would be installed again as if new.
     if ! cmake --build "$BUILD" -j"$(nproc)" > "$BUILD/build.log" 2>&1; then
         grep -E "error|warning" "$BUILD/build.log" || true
@@ -239,6 +245,19 @@ install|install-prebuilt)
     "$BUILD/fht_tests" >/dev/null || die "Unit tests failed on the Frame"
     say "Build OK, tests passed"
     fi
+
+    # The 8-bit image backbone for ncnn (umetrack_backbone = ncnn_int8): made here from the float one the PC split off
+    # (tools/umetrack/split_backbone.py) and the int8 model's scales (.table). Remade on every install (a second).
+    for t in "$MODELS_DIR"/umetrack/*_backbone.table; do
+        [ -f "$t" ] && [ -x "$NCNN_DIR/bin/ncnn2int8" ] || continue
+        b=${t%.table}
+        if "$NCNN_DIR/bin/ncnn2int8" "$b.ncnn.param" "$b.ncnn.bin" "${b}_int8.ncnn.param" "${b}_int8.ncnn.bin" "$t" >/dev/null 2>&1; then
+            chmod --reference="$b.ncnn.bin" "${b}_int8.ncnn.param" "${b}_int8.ncnn.bin"
+            say "8-bit image backbone: $(basename "$b")_int8"
+        else
+            say "Couldn't make $(basename "$b")_int8: the tracker will run that network whole in ONNX Runtime"
+        fi
+    done
 
     mkdir -p "$ROOT/driver" "$ROOT/bin"
     rm -rf "$DRIVER"; cp -r "$BUILD/fht" "$DRIVER"

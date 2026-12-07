@@ -148,7 +148,8 @@ It stands on other people's work:
 - **Google**: [MediaPipe Hands](https://github.com/google-ai-edge/mediapipe) models (Apache-2.0).
 - **Ultraleap**: the GenericHand model (Apache-2.0).
 - **Valve**: the glove model from the SteamVR Unity Plugin (BSD-3-Clause) and the OpenVR SDK headers (BSD-3-Clause).
-- [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), [RmlUi](https://github.com/mikke89/RmlUi) (MIT),
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime) (MIT), [ncnn](https://github.com/Tencent/ncnn) (BSD-3-Clause),
+  [RmlUi](https://github.com/mikke89/RmlUi) (MIT),
   [stb](https://github.com/nothings/stb) (MIT / public domain), the Inter and JetBrains Mono fonts (OFL),
   [uv](https://github.com/astral-sh/uv) (MIT / Apache-2.0).
 

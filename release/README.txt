@@ -74,8 +74,8 @@ On this PC
   Settings: %LOCALAPPDATA%\FrameHandTracking\driver.txt (Linux: ~/.config/frame-hand-tracking/driver.txt).
   Log: SteamVR's vrserver.txt (lines starting [fht]; "[fht] listening on UDP" means the driver loaded).
 
-Licenses: UmeFrame is MIT. Included: MediaPipe models (Apache-2.0), ONNX Runtime (MIT), uv (MIT/Apache-2.0),
-and in the hand model: Ultraleap's GenericHand (Apache-2.0), Valve's glove from the SteamVR Unity Plugin (BSD-3),
+Licenses: UmeFrame is MIT. Included: MediaPipe models (Apache-2.0), ONNX Runtime (MIT), ncnn (BSD-3, in the tracker),
+uv (MIT/Apache-2.0), and in the hand model: Ultraleap's GenericHand (Apache-2.0), Valve's glove from the SteamVR Unity Plugin (BSD-3),
 stb_image (public domain / MIT); in the settings page: RmlUi (MIT), the Inter and JetBrains Mono fonts (OFL).
 Nothing from Meta or from any game is included: UmeTrack (CC BY-NC 4.0) and Meta's
 models are built on your PC from copies it downloads or you provide.

@@ -20,7 +20,7 @@ import zipfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UMETRACK_TOOLS = ['build_umetrack.py', 'export_onnx.py', 'onnx_run.py', 'quantize.py', 'export_hand_model.py',
-                  'lib_patch.py', 'pytorch3d_shim_transforms.py']
+                  'lib_patch.py', 'pytorch3d_shim_transforms.py', 'split_backbone.py']
 
 
 def tree(stage, version, bundle, uv, win, pc_driver):

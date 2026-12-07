@@ -178,6 +178,12 @@ if (-not $Uninstall -and $Models -eq "meta") {
     } else {
         Write-Host "[fht] Using Meta's models built earlier ($stage; -Rebuild or -Firmware to build again)"
     }
+    # The image backbones split off for ncnn (the Frame makes their 8-bit copies); without them the tracker runs the
+    # whole networks in ONNX Runtime, so a failure here only costs speed.
+    $py = Find-Python
+    $pre = $py.pre
+    & $py.exe @pre (Join-Path $repo "tools\umetrack\split_backbone.py") $stage
+    if ($LASTEXITCODE -ne 0) { Write-Host "[fht] Couldn't split off the image backbones (see above): the Frame will run Meta's models in ONNX Runtime alone (slower)" }
     $metaTar = Join-Path $env:TEMP "fht-meta-models.tar.gz"
     if (Test-Path $metaTar) { Remove-Item $metaTar }
     tar -czf $metaTar -C $stage .

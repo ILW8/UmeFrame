@@ -47,6 +47,7 @@ OrtSession::OrtSession() : impl_(std::make_unique<Impl>()) {}
 OrtSession::~OrtSession() = default;
 
 bool OrtSession::load(const std::string& path, int threads, std::string& error) {
+    impl_ = std::make_unique<Impl>();  // a model loaded before goes
     if (!api()) {
         error = "ONNX Runtime API version mismatch";
         return false;

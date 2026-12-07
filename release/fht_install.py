@@ -256,7 +256,17 @@ def build_umetrack():
     return True
 
 
+def split_backbone(stage):
+    """The models' image backbones, split off for ncnn (tools/umetrack/split_backbone.py); the Frame makes their 8-bit
+    copies. Without them the tracker runs the whole networks in ONNX Runtime, so a failure only costs speed."""
+    r = subprocess.run([build_python(), os.path.join(UME_TOOLS, 'split_backbone.py'), stage])
+    if r.returncode != 0:
+        say(f'Couldn\'t split off the image backbones of the models in {stage} (see above): the Frame will run them in '
+            'ONNX Runtime alone (slower)')
+
+
 def pack_umetrack():
+    split_backbone(UME_STAGE)
     tmp = os.path.join(tempfile.gettempdir(), 'fht-umetrack-models.tar.gz')
     with tarfile.open(tmp, 'w:gz') as t:
         for f in sorted(os.listdir(UME_STAGE)):
@@ -278,6 +288,7 @@ def ask_firmware(ask):
 
 
 def pack_meta():
+    split_backbone(META_STAGE)
     tmp = os.path.join(tempfile.gettempdir(), 'fht-meta-models.tar.gz')
     with tarfile.open(tmp, 'w:gz') as t:
         for f in sorted(os.listdir(META_STAGE)):
