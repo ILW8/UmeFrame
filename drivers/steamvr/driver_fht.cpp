@@ -632,6 +632,20 @@ public:
                         "frames carried on past a late camera frame, look-ahead used on %d%% of display frames, %d camera "
                         "frames taken from packets that came in a bunch",
                         serial(), delay_sum_ / delay_n_, late_ms_, interp_late_, look_frames_ * 100 / delay_n_, ingested_);
+                if (brake_strength_ > 0 && brake_all_ > 0)
+                    log("%s velocity braking (strength %.1f): velocity cut on %d%% of display frames (the hand slowing)",
+                        serial(), brake_strength_, brake_frames_ * 100 / brake_all_);
+                brake_frames_ = brake_all_ = 0;
+                if (clock_drops_ > 0)
+                    log("%s camera clock mapping: dropped %d times by %.1f ms on average (a quicker packet), eased in "
+                        "at 2%% instead of stepping the shown time", serial(), clock_drops_, clock_drop_sum_ / clock_drops_);
+                clock_drops_ = 0;
+                clock_drop_sum_ = 0;
+                if (vel_adaptive_ && adapt_n_ > 0)
+                    log("%s velocity window: adaptive 30-200 ms, quick 30 ms share %.0f%% on average", serial(),
+                        adapt_sum_ * 100 / adapt_n_);
+                adapt_sum_ = 0;
+                adapt_n_ = 0;
                 ingested_ = 0;
                 delay_sum_ = 0;
                 delay_n_ = interp_late_ = look_frames_ = 0;
@@ -659,6 +673,13 @@ public:
         aim_mrot_.set_params(p.root_rot);
     }
 
+    // Adaptive velocity window: below calm_mps of disagreement between the short- and long-window velocities the long
+    // one is used, from react_mps on the short one, blended in between.
+    void set_velocity_adapt(float calm_mps, float react_mps) {
+        vel_calm_ = std::max(calm_mps, 0.0f);
+        vel_react_ = std::max(react_mps, vel_calm_ + 0.01f);
+    }
+    void set_velocity_brake(float strength) { brake_strength_ = std::max(strength, 0.0f); }
     void set_max_speed(float mps) { max_speed_ = mps > 0 ? mps : 3.5f; }
 
     // Debug skeleton view (debug_skeleton = 1): send this hand's joints and SteamVR skeleton to fht_handview.
@@ -727,7 +748,9 @@ public:
         interp_look_ = lookahead;
         interp_vel_ = velocity;
         interp_ang_ = angular < 0 ? velocity : angular;
-        vel_window_ns_ = static_cast<int64_t>(std::clamp(window_ms, 5.0f, 200.0f) * 1e6f);
+        // window_ms < 0: adaptive (see velocity_at).
+        vel_adaptive_ = window_ms < 0;
+        vel_window_ns_ = vel_adaptive_ ? kVelShortNs : static_cast<int64_t>(std::clamp(window_ms, 5.0f, 200.0f) * 1e6f);
         interp_predict_ms_ = predict_ms;
         interp_delay_ms_ = delay_ms;
         interp_extra_ms_ = extrapolate_ms;
@@ -743,7 +766,9 @@ public:
                 gap_ms_ += 0.1f * (static_cast<float>(cam_gap) - gap_ms_);
             }
             double since = static_cast<double>(now - interp_buf_.back().arrived) * 1e-9;
-            off_min_ = std::min(off_min_ + 0.5 * since, off);  // the fastest delivery, creeping up 0.5 ms/s
+            double before = off_min_ + 0.5 * since;
+            off_min_ = std::min(before, off);  // the fastest delivery, creeping up 0.5 ms/s
+            if (before - off_min_ > 1.0) ++clock_drops_, clock_drop_sum_ += before - off_min_;
         } else if (!interp_clock_ok_) {
             off_min_ = off;
         }
@@ -798,8 +823,21 @@ public:
         std::vector<const Sample*> seq;  // the real frames, then the look-ahead
         for (const auto& smp : interp_buf_) seq.push_back(&smp);
         if (look) seq.push_back(ahead);
-        // Show time on the camera clock.
-        double show = static_cast<double>(now) - (off_min_ + delay) * 1e6;
+        // Show time on the camera clock. The clock mapping (the fastest delivery) drops at once whenever a packet
+        // comes in quicker than any lately; over Wi-Fi that's every few seconds, by several ms, and each drop moved
+        // the shown time forward in one go: a step in a fast-moving hand (Minty, 2026-12-07: judder on fast moves
+        // over Steam Link, none on the Frame, where delivery is steady and the mapping barely moves). So the shown
+        // time follows the mapping at most 2% faster or slower than real time, never in steps.
+        if (!off_show_set_ || std::fabs(off_min_ - off_show_) > 100) {
+            off_show_ = off_min_;
+            off_show_set_ = true;
+        } else {
+            double dt_ms = last_show_ns_ ? std::min(static_cast<double>(now - last_show_ns_) * 1e-6, 50.0) : 0.0;
+            double step = 0.02 * dt_ms;
+            off_show_ += std::clamp(off_min_ - off_show_, -step, step);
+        }
+        last_show_ns_ = now;
+        double show = static_cast<double>(now) - (off_show_ + delay) * 1e6;
         bool late = false;
         if (!eval_at(seq, show, hs, aim, late)) {
             look_last_ok_ = false;
@@ -904,6 +942,34 @@ public:
         return Pose{p.position + (q.position - p.position) * k, r};
     }
 
+    // Braking (interp_velocity_brake): SteamVR carries the hand on with the velocity we give it, over Steam Link by
+    // tens of ms, and the measured velocity drops a moment after the hand stops: the hand ran past the stop and came
+    // back (Minty, 2026-12-07: "definitely overshoot"; interp_velocity = 0 cured it but felt laggy). While the hand
+    // speeds up or moves steadily it gets the full velocity; once its speed falls below 85% of the recent peak (which
+    // fades over 150 ms), the velocity given is cut by (speed / 85% of peak)^strength, so it stops where the hand did.
+    // Turning gets the same, on its own peak.
+    void brake() {
+        auto now = std::chrono::steady_clock::now();
+        float dt = brake_have_ ? std::chrono::duration<float>(now - brake_t_).count() : 0.0f;
+        brake_t_ = now;
+        brake_have_ = true;
+        if (brake_strength_ <= 0) return;
+        float fade = std::exp(-std::clamp(dt, 0.0f, 0.1f) / 0.15f);
+        auto cut = [&](Vec3& v, float& peak) {
+            float sp = length(v);
+            peak = std::max(sp, peak * fade);
+            float knee = 0.85f * peak;
+            if (peak < 1e-4f || sp >= knee) return 1.0f;
+            float k = std::pow(sp / knee, brake_strength_);
+            v = v * k;
+            return k;
+        };
+        float k = cut(iv_, brake_peak_v_);
+        cut(iw_, brake_peak_w_);
+        if (k < 0.99f) ++brake_frames_;
+        ++brake_all_;
+    }
+
     // Velocity of the shown motion at `show` (iv_, iw_), for SteamVR's carry-on.
     void velocity_at(const std::vector<const Sample*>& seq, double show) {
         iv_ = iw_ = {};
@@ -913,11 +979,11 @@ public:
         if (!find_step(seq, show, ia, t, late)) return;
         // Velocity of the shown motion: this step's, blended in from the previous step's over the step, so it doesn't
         // jump at each camera frame (a jump would make SteamVR's carry-on step too). Capped like Meta's preset.
-        auto step_vel = [&](size_t i, Vec3& v, Vec3& w) {
+        auto over = [&](size_t i, int64_t window_ns, Vec3& v, Vec3& w) {
             // Over at least ~30 ms (one step at 30 a second; a few at 90): a single 11 ms step's velocity is three
             // times as noisy, and SteamVR carries the hand on with it.
             size_t j = i;
-            while (j > 0 && seq[i + 1]->ts - seq[j]->ts < vel_window_ns_) --j;
+            while (j > 0 && seq[i + 1]->ts - seq[j]->ts < window_ns) --j;
             const Sample& p0 = *seq[j];
             const Sample& p1 = *seq[i + 1];
             float dt = static_cast<float>(p1.ts - p0.ts) * 1e-9f;
@@ -931,6 +997,22 @@ public:
                 w = Vec3{d.x, d.y, d.z} * (ang / sn / dt);
             }
         };
+        // Adaptive (the PC's auto): velocity over 30 ms and over 200 ms. While they agree (a still hand, or a steady
+        // sweep) the calm 200 ms one is used, so Steam Link's long carry-on doesn't turn its wobble into vibration;
+        // when they disagree (the hand starts, stops or turns) the quick 30 ms one is, so the hand doesn't trail or
+        // overshoot. The same idea as the one-euro filter: smooth when calm, quick when it matters.
+        auto step_vel = [&](size_t i, Vec3& v, Vec3& w) {
+            if (!vel_adaptive_) return over(i, vel_window_ns_, v, w);
+            Vec3 vs{}, ws{}, vl{}, wl{};
+            over(i, kVelShortNs, vs, ws);
+            over(i, kVelLongNs, vl, wl);
+            float k = std::clamp((length(vs - vl) - vel_calm_) / (vel_react_ - vel_calm_), 0.0f, 1.0f);
+            k = k * k * (3 - 2 * k);
+            v = vl + (vs - vl) * k;
+            w = wl + (ws - wl) * k;
+            adapt_sum_ += k;
+            ++adapt_n_;
+        };
         Vec3 vc{}, wc{}, vp{}, wp{};
         step_vel(ia, vc, wc);
         if (ia > 0) step_vel(ia - 1, vp, wp);
@@ -941,6 +1023,7 @@ public:
         float sp = length(iv_);
         if (sp > max_speed_) iv_ = iv_ * (max_speed_ / sp);
         if (t > 1.0f) iv_ = iw_ = {};  // already carrying on past a late frame: don't add more
+        brake();
     }
 private:
     // Meta's way: filter the wrist position, the wrist rotation and every joint's rotation (relative to the wrist)
@@ -1062,6 +1145,11 @@ private:
     std::deque<Sample> pre_buf_;    // the frames as they were before a bunch's first ingest()
     bool have_pre_ = false;
     int64_t vel_window_ns_ = 30'000'000;  // shown velocity measured over at least this (interp_velocity_window_ms)
+    static constexpr int64_t kVelShortNs = 30'000'000, kVelLongNs = 200'000'000;
+    bool vel_adaptive_ = false;           // interp_velocity_window_ms = auto on a PC
+    float vel_calm_ = 0.05f, vel_react_ = 0.40f;  // interp_velocity_adapt_calm_mps / _react_mps
+    double adapt_sum_ = 0;                // quick-window share, for the log
+    int adapt_n_ = 0;
     float interp_ang_ = 1;                // turn rate given to SteamVR, as a share (interp_angular_velocity)
     bool interp_look_ = true;       // use the tracker's look-aheads (interp_lookahead)
     // Look-ahead blending: how much of the prediction to use by hand speed (none when still: a still hand has no lag
@@ -1083,8 +1171,18 @@ private:
     int64_t last_look_ns_ = 0;      // when a look-ahead was last usable
     int look_frames_ = 0;           // display frames that used a look-ahead (for the log)
     Vec3 iv_{}, iw_{};  // velocity of the shown (interpolated) aim pose, m/s and rad/s
+    float brake_strength_ = 0;            // interp_velocity_brake (0 = off)
+    float brake_peak_v_ = 0, brake_peak_w_ = 0;
+    std::chrono::steady_clock::time_point brake_t_{};
+    bool brake_have_ = false;
+    int brake_frames_ = 0, brake_all_ = 0;  // for the log
     std::deque<Sample> interp_buf_;
     double off_min_ = 0, late_ms_ = 0, delay_sum_ = 0;
+    double off_show_ = 0;                 // off_min_ as the shown time follows it (no steps; see interpolate)
+    bool off_show_set_ = false;
+    int64_t last_show_ns_ = 0;
+    int clock_drops_ = 0;                 // clock mapping drops over 1 ms, for the log
+    double clock_drop_sum_ = 0;
     int delay_n_ = 0, interp_late_ = 0;
     float gap_ms_ = 33;
     // Motion evenness check (see update()).
@@ -1756,7 +1854,10 @@ private:
                                          static_cast<float>(cfg_.get_double("interp_predict_ms", 0)),
                                          cfg_.get_bool("interp_lookahead", true),
                                          interp_auto_setting("interp_angular_velocity", -1.0f, 0.0f),
-                                         interp_auto_setting("interp_velocity_window_ms", 30.0f, 200.0f));
+                                         interp_window_setting());
+            hands_[s]->set_velocity_brake(interp_auto_setting("interp_velocity_brake", 0.0f, 2.0f));
+            hands_[s]->set_velocity_adapt(static_cast<float>(cfg_.get_double("interp_velocity_adapt_calm_mps", 0.05)),
+                                          static_cast<float>(cfg_.get_double("interp_velocity_adapt_react_mps", 0.40)));
             hands_[s]->set_max_speed(static_cast<float>(cfg_.get_double("max_hand_speed_mps", mp.max_speed[0])));
             // The hand model (fht_handview, on the Frame) is fed the same way as the debug skeleton view.
             hands_[s]->set_debug_view(cfg_.get_bool("debug_skeleton", false) || hand_model_wanted());
@@ -1846,8 +1947,16 @@ private:
     // Over Steam Link SteamVR predicts much further ahead, so the velocity's small wobbles were multiplied into a
     // vibrating hand (Minty, 2026-12-07: velocity off "completely solved it" but felt laggy). On a PC auto = velocity
     // on, turning off (it swings the fingertips most), measured over 200 ms: "hands feel smooth, and it feels like a
-    // reasonable amount of latency". On the Frame: velocity and turning on, over 30 ms. A number is used as it is.
-    float interp_velocity_setting() { return interp_auto_setting("interp_velocity", 1.0f, 1.0f); }
+    // reasonable amount of latency". A tester found that laggy (2026-12-07), so the PC's window is now adaptive
+    // (30-200 ms, see velocity_at). On the Frame: velocity and turning on, over 30 ms. A number is used as it is.
+    // PC auto = half the velocity (Minty, 2026-12-07: with braking and react 0.4 "a nice balance"; full velocity
+    // overshot stops over Steam Link, none felt laggy).
+    float interp_velocity_setting() { return interp_auto_setting("interp_velocity", 1.0f, 0.5f); }
+    // interp_velocity_window_ms: auto = 30 on the Frame, adaptive on a PC; "adaptive" on either (-1); or a number.
+    float interp_window_setting() {
+        if (cfg_.get_string("interp_velocity_window_ms", "auto") == "adaptive") return -1.0f;
+        return interp_auto_setting("interp_velocity_window_ms", 30.0f, -1.0f);
+    }
     float interp_auto_setting(const char* key, float frame_value, float pc_value) {
         std::string v = cfg_.get_string(key, "auto");
         if (v == "auto" || v.empty()) return on_frame_ ? frame_value : pc_value;

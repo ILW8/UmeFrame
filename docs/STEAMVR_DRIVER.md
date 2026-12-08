@@ -93,8 +93,13 @@ it has to use those.
   local clock by the fastest delivery seen, so late or bunched packets don't change the pace; a late frame is
   extrapolated along the last step for up to `interp_extrapolate_ms` (20). SteamVR gets the shown motion's velocity
   (`interp_velocity`) and can be asked to look further ahead (`interp_predict_ms`). Minty: "finally true smoothness".
-  On a PC (Steam Link) `auto` gives SteamVR the velocity measured over 200 ms and no turn rate
-  (`interp_velocity_window_ms`, `interp_angular_velocity`); the Frame uses 30 ms and the turn rate.
+  On a PC (Steam Link) `auto` gives SteamVR no turn rate (`interp_angular_velocity`) and an adaptive velocity
+  window (`interp_velocity_window_ms`): 200 ms while the hand is still or moving steadily, 30 ms when it starts, stops
+  or changes direction (`interp_velocity_adapt_calm_mps`, `interp_velocity_adapt_react_mps`). A number fixes the
+  window; `adaptive` uses the adaptive one on the Frame too. The Frame's auto is 30 ms and the turn rate.
+  `interp_velocity` auto gives SteamVR all of the velocity on the Frame and half on a PC.
+  `interp_velocity_brake` (auto: 2 on a PC, off on the Frame) cuts the velocity faster than the hand slows down, so
+  SteamVR's carry-on doesn't run the hand past a stop.
   Log: "interpolation: shown N ms behind".
 - Removed 2026-11-23: `motion = predict` (velocity prediction, rotation prediction and gliding corrections). Once the
   tracker's own choppiness was fixed, it still left 3-5 visible copies of a moving hand; interpolation didn't. Its
@@ -127,7 +132,9 @@ cmake --build build --config Release
 
 The release installer (`install.bat`) does all of this for you: it ships a prebuilt driver, copies it to
 `%LOCALAPPDATA%\FrameHandTracking\driver\fht` (Linux PC: `~/.local/share/frame-hand-tracking/driver/fht`), registers
-it (unregistering other copies called `fht`, e.g. a dev build), and creates `driver.txt` from the example if there's none. A driver SteamVR has loaded is moved aside and replaced, so
+it (unregistering other copies called `fht`, e.g. a dev build), and creates `driver.txt` from the example if there's none. A kept `driver.txt` gets any settings added since it was
+made, at their defaults with their comments, next to where the example has them (`installer/conf_merge.py`; the Frame
+installer does the same for `handtracking.conf`); values already in it are never changed. A driver SteamVR has loaded is moved aside and replaced, so
 SteamVR can stay open; restart it to load the new one. `install.bat --pc-only` does just this part.
 
 ## Register and test without a Frame

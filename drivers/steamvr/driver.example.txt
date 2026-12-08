@@ -130,17 +130,31 @@ aim_beta = 1.5
 # then make it carry on along the last step for up to interp_extrapolate_ms).
 interp_delay_ms = 0
 interp_extrapolate_ms = 20
-# interp_velocity: SteamVR is given the hand's velocity and carries it on to each displayed frame (auto = on; or
-# 1 / 0).
+# interp_velocity: SteamVR is given this share of the hand's velocity and carries it on to each displayed frame
+# (auto: all of it on the Frame, half on a PC, where Steam Link carries it much further and full velocity overshot
+# stops; or a number, 0-1).
 # interp_predict_ms: carry it this much further ahead (less lag, but overshoots when you stop; try 10-30). Ignored
 # while the tracker's look-ahead is in use (the two together jitter).
 interp_velocity = auto
 # Tuning it (read live): interp_angular_velocity = the turn rate's share (turning is what swings the fingertips most);
 # interp_velocity_window_ms = how much motion the velocity is measured over (5-200; longer is calmer but slower to
 # follow a sudden stop). auto: on the Frame turning on and 30 ms; on a PC, where SteamVR carries the hand much further
-# ahead over Steam Link and short-window velocity made it vibrate, turning off and 200 ms.
+# ahead over Steam Link and short-window velocity made it vibrate, turning off and an adaptive window: 200 ms (calm)
+# while the hand is still or moving steadily, 30 ms (quick) when it starts, stops or changes direction.
+# adaptive: the adaptive window on the Frame too. A number fixes the window (1.1 used 200 on a PC; 1.0 used 30
+# with interp_angular_velocity = 1).
 interp_angular_velocity = auto
 interp_velocity_window_ms = auto
+# Adaptive window (PC auto, or adaptive): how much the 30 ms and 200 ms velocities may differ (m/s) before it goes
+# quick. Below calm: the 200 ms one; from react on: the 30 ms one; blended in between. Vibrating when still: raise
+# calm. Trailing behind when you move: lower react.
+interp_velocity_adapt_calm_mps = 0.05
+interp_velocity_adapt_react_mps = 0.40
+# Braking: once the hand slows below 85% of its recent speed, the velocity given to SteamVR is cut faster than the
+# hand slows (by its speed share to this power), so SteamVR's carry-on doesn't run it past where it stopped. 0 = off,
+# higher = harder braking. auto: off on the Frame (its carry-on is short), 2 on a PC (Steam Link carries much further).
+# Still overshooting: raise it, or lower interp_velocity (0.5 = half the carry-on).
+interp_velocity_brake = auto
 interp_predict_ms = 0
 # With the tracker's look-ahead (umetrack_emm = 1 in handtracking.conf: Meta's motion model predicts the next camera
 # frame), blend towards that prediction instead of waiting for the real frame: about one camera interval (~30 ms)

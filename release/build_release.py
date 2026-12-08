@@ -34,6 +34,7 @@ def tree(stage, version, bundle, uv, win, pc_driver):
     shutil.copy(os.path.join(REPO, 'LICENSE'), top)
     shutil.copy(uv, os.path.join(top, 'bin', 'uv.exe' if win else 'uv'))
     shutil.copy(os.path.join(rel, 'fht_install.py'), app)
+    shutil.copy(os.path.join(REPO, 'installer', 'conf_merge.py'), app)  # adds new settings to kept settings files
     shutil.copy(os.path.join(REPO, 'requirements.txt'), app)
     open(os.path.join(app, 'VERSION'), 'w').write(version + '\n')
     shutil.copy(bundle, os.path.join(app, 'frame', 'fht-frame.tar.gz'))

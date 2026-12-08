@@ -42,7 +42,7 @@ mkdir -p "$B/src/third_party" "$B/src/installer" "$B/src/config" "$B/src/drivers
 cp -r "$REPO/third_party/mediapipe" "$B/src/third_party/"
 mkdir -p "$B/src/third_party/umetrack"; cp "$REPO"/third_party/umetrack/{LICENSE,README.md} "$B/src/third_party/umetrack/"
 cp -r "$REPO/installer/systemd" "$B/src/installer/"
-cp "$REPO/installer/frame_install.sh" "$B/src/installer/"
+cp "$REPO/installer/frame_install.sh" "$REPO/installer/conf_merge.py" "$B/src/installer/"
 cp "$REPO/config/handtracking.example.conf" "$B/src/config/"
 cp "$REPO/drivers/steamvr/driver.example.txt" "$B/src/drivers/steamvr/"
 for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done

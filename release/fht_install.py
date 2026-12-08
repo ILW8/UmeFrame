@@ -539,6 +539,29 @@ def update_old_defaults(path):
             f.write(new)
 
 
+def add_new_settings(example, path):
+    """Settings added by updates since the file was made: added at their defaults, with their comments (values
+    already there are kept). conf_merge.py sits next to this script in a release, in installer/ in the repo."""
+    for d in (APP, os.path.join(os.path.dirname(APP), 'installer')):
+        if os.path.isfile(os.path.join(d, 'conf_merge.py')) and d not in sys.path:
+            sys.path.insert(0, d)
+    try:
+        import conf_merge
+        with open(example, encoding='utf-8', newline='') as f:
+            ex = f.read()
+        with open(path, encoding='utf-8', newline='') as f:
+            old = f.read()
+        new, added = conf_merge.merge(ex, old)
+        if added:
+            with open(path, 'w', encoding='utf-8', newline='') as f:
+                f.write(new)
+            shown = ', '.join(added[:6]) + (f' and {len(added) - 6} more' if len(added) > 6 else '')
+            say(f'{os.path.basename(path)}: added {len(added)} new setting{"s" if len(added) != 1 else ""} at their '
+                f'defaults ({shown})')
+    except Exception as e:  # never fails the install: the file works as it is
+        say(f'{os.path.basename(path)}: couldn\'t add new settings ({e}); it works as it is')
+
+
 def install_pc(ask, report):
     """Copies and registers this PC's driver; True when done."""
     if not os.path.isfile(os.path.join(PC_SRC, 'driver.vrdrivermanifest')):
@@ -583,6 +606,7 @@ def install_pc(ask, report):
     if os.path.isfile(PC_CONF):
         say(f'Settings: {PC_CONF} (kept)')
         update_old_defaults(PC_CONF)
+        add_new_settings(PC_EXAMPLE, PC_CONF)
     elif os.path.isfile(PC_EXAMPLE):
         os.makedirs(os.path.dirname(PC_CONF), exist_ok=True)
         shutil.copy(PC_EXAMPLE, PC_CONF)

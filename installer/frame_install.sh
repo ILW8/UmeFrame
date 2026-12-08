@@ -365,6 +365,17 @@ DESKTOP
         sed -i -E "s/$re_bfr/\\1# \\2  (removed: fixed in Steam Link and Babble Frame Runtime)/" "$CONF/driver.txt"
         say "driver.txt: bfr_compat commented out (no longer needed: fixed upstream)"
     fi
+    # Settings added by updates since a file was made: added to it at their defaults, with their comments, so
+    # they can be tuned (values already there are kept; see installer/conf_merge.py).
+    for pair in "drivers/steamvr/driver.example.txt:driver.txt" "config/handtracking.example.conf:handtracking.conf"; do
+        ex="$SRC/${pair%%:*}"; f="$CONF/${pair##*:}"
+        [ -f "$SRC/installer/conf_merge.py" ] && [ -f "$ex" ] && [ -f "$f" ] || continue
+        if out=$(python3 -I "$SRC/installer/conf_merge.py" "$ex" "$f" 2>&1); then
+            if [ -n "$out" ]; then say "$out"; fi
+        else
+            say "${pair##*:}: couldn't add new settings ($out); it works as it is"
+        fi
+    done
     say "Config: $CONF (existing files kept)"
     if [ -n "$hand_glb" ]; then  # the user's own model (e.g. from their copy of The Lab): stays on this headset
         mkdir -p "$CONF/hands"
