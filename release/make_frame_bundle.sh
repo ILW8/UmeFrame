@@ -45,7 +45,13 @@ cp -r "$REPO/installer/systemd" "$B/src/installer/"
 cp "$REPO/installer/frame_install.sh" "$REPO/installer/conf_merge.py" "$B/src/installer/"
 cp "$REPO/config/handtracking.example.conf" "$B/src/config/"
 cp "$REPO/drivers/steamvr/driver.example.txt" "$B/src/drivers/steamvr/"
-for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
+for f in frame_cams.sh frame_cam4_test.sh frame_calib_probe.sh fast_hands.sh camera_switch.sh; do cp "$REPO/tools/$f" "$B/src/tools/"; done
+# The model build scripts, for building the models on the Frame itself (frame_install.sh --build-models; no PC)
+cp "$REPO/requirements.txt" "$B/src/"
+mkdir -p "$B/src/tools/umetrack" "$B/src/docs/meta_runtime"
+for f in build_umetrack.py export_onnx.py onnx_run.py quantize.py export_hand_model.py lib_patch.py \
+         pytorch3d_shim_transforms.py split_backbone.py; do cp "$REPO/tools/umetrack/$f" "$B/src/tools/umetrack/"; done
+(cd "$REPO/docs/meta_runtime" && tar -cf - --exclude=__pycache__ --exclude='*.pyc' tools) | tar -xf - -C "$B/src/docs/meta_runtime"
 cp "$REPO/LICENSE" "$B/LICENSE"
 # Licenses of what's built into fht_handview: Ultraleap's GenericHand (Apache-2.0), Valve's glove (BSD-3), stb_image
 mkdir -p "$B/licenses"

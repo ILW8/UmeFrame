@@ -215,9 +215,9 @@ endif()
 
 # ---- camtap (Linux / Frame): XRService camera-buffer tap + dump tool. See docs/CAMTAP.md.
 if(UNIX AND NOT APPLE)
-  add_library(fht_camtap SHARED src/camtap/camtap_shim.cpp)
+  add_library(fht_camtap SHARED src/camtap/camtap_shim.cpp src/camtap/camtap_modeswitch.cpp)
   target_include_directories(fht_camtap PRIVATE src)
-  target_link_libraries(fht_camtap PRIVATE dl)
+  target_link_libraries(fht_camtap PRIVATE dl pthread)
   set_target_properties(fht_camtap PROPERTIES CXX_VISIBILITY_PRESET hidden)
   target_compile_options(fht_camtap PRIVATE -Wall -Wextra -fno-exceptions)
   add_executable(fht_camtap_dump tools/fht_camtap_dump.cpp)

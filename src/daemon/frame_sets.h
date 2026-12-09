@@ -72,6 +72,7 @@ struct SetMember {
 struct FrameSet {
     int64_t timestamp_ns = 0;  // earliest member's timestamp
     std::vector<SetMember> members;
+    std::vector<int> absent;   // cameras that took a dark (or unsorted) frame at this moment: nothing to wait for
 };
 
 class FrameSetBuilder {
@@ -83,6 +84,11 @@ public:
     // Add a scene frame. Emits (via `out`) every set that is now finished: full, or older than `max_wait_ns` behind
     // the newest frame seen (a camera dropped a frame). Partial sets are emitted too; `members.size()` tells.
     void add(const SetMember& m, const std::function<void(const FrameSet&)>& out);
+    // A camera's frame at this moment wasn't a scene frame (a controller frame): the set taken at the same moment
+    // needn't wait for it. With XRService's controller mode at a higher SLAM rate, some cameras give a scene frame
+    // while another gives a controller frame (Minty, 2026-12-09: mode 4 at 60 Hz, 60 sets/s, half of them partial),
+    // and every such set waited kMaxWaitNs (20 ms) for a frame that was never coming.
+    void absent(int camera, int64_t timestamp_ns, const std::function<void(const FrameSet&)>& out);
 
     static constexpr int64_t kSameMomentNs = 4'000'000;  // cameras expose within ~1 ms; generous
     static constexpr int64_t kMaxWaitNs = 20'000'000;
@@ -91,6 +97,20 @@ public:
     uint64_t partial_sets() const { return partial_; }
 
 private:
+    void flush(int64_t newest, const std::function<void(const FrameSet&)>& out);
+    // Each camera's rhythm: the gaps between its frames (scene or not). In XRService's controller mode at 60 the
+    // lower cameras repeat 8.4 / 8.4 / 16.7 ms (scene frames evenly every 16.7) while the upper camera repeats
+    // 25.1 / 8.4 (a scene frame every 33.4): every other set has no upper frame at all, and waited 20 ms for it
+    // (Minty, 2026-12-09: laggy, choppy without the motion model). A repeating pattern (period 1-3 gaps) predicts
+    // the camera's next frame; a camera whose next frame is due after a set's moment isn't waited for.
+    struct Rhythm {
+        int64_t last_ts = 0;
+        int64_t gaps[6] = {};
+        int n = 0;  // gaps held (up to 6, newest last)
+    };
+    void note(int camera, int64_t ts);
+    int64_t next_due(const Rhythm& r) const;  // 0 = no steady pattern
+    std::map<int, Rhythm> rhythm_;
     int expected_;
     std::vector<FrameSet> open_;
     uint64_t full_ = 0, partial_ = 0;

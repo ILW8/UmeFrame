@@ -84,9 +84,9 @@ const char* const kColors[][2] = {{"8CC7FF", "Pale blue"}, {"4FE0C8", "Mint"}, {
                                    {"F4F4F8", "White"},     {"FFB35C", "Amber"}, {"A78BFA", "Violet"},
                                    {"303132", "Gray"}};
 
-// Fast hands as XRService's settings file has it: "off", or the rate its camera mode gives ("45", "60", "90"; another
-// mode number: "mode N"). Only captureSessionSettings.trackingCameras is looked at; fast_hands.sh writes it.
-std::string read_fast_hands(const std::string& path) {
+// Fast hands as XRService's settings file has it (1.1.x switched it there): "off", or the rate its camera mode gives
+// ("45", "60", "90"; another mode number: "mode N"). Only captureSessionSettings.trackingCameras is looked at.
+std::string read_fast_hands_xrs(const std::string& path) {
     if (path.empty()) return "off";
     FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return "off";
@@ -110,6 +110,19 @@ std::string read_fast_hands(const std::string& path) {
     return m == 2 ? "45" : m == 3 ? "60" : m == 4 ? "90" : "mode " + std::to_string(m);
 }
 
+// Fast hands as chosen (since 2026-12-09 it switches live, through camtap): config_dir/fast_hands, "off" / "60" / "90". Without that file, what an older version left in XRService's settings file.
+std::string read_fast_hands(const std::string& config_dir, const std::string& xrs) {
+    if (FILE* f = std::fopen((fs::path(config_dir) / "fast_hands").c_str(), "r")) {
+        char buf[16] = {};
+        size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+        std::fclose(f);
+        std::string v(buf, n);
+        while (!v.empty() && (v.back() == '\n' || v.back() == ' ' || v.back() == '\r')) v.pop_back();
+        if (v == "off" || v == "60" || v == "90") return v;
+    }
+    return read_fast_hands_xrs(xrs);
+}
+
 // Settings the tracker only reads when it starts: changed together, written by Apply (which restarts it).
 bool needs_restart(const std::string& key) { return key == "backend" || key == "umetrack_emm"; }
 
@@ -125,8 +138,7 @@ struct Page::Impl {
     int running = -1;
     std::string active;  // the models the tracker really started (fht-trackerd.model), "" = not yet / not running
     bool in_update = false, changed = true;
-    std::string fast;  // fast hands now (XRService's file): off | 45 | 60 | 90
-    fs::file_time_type xrs_mtime{};
+    std::string fast;  // fast hands now: off | 60 | 90 (45: left by 1.1.x in XRService's file)
     Rml::ElementDocument* doc = nullptr;
     Rml::DataModelHandle model;
 
@@ -143,7 +155,7 @@ struct Page::Impl {
         closable = static_cast<bool>(hooks.close);
         tracker.load();
         driver.load();
-        fast = read_fast_hands(paths.xrservice_settings);
+        fast = paths.xrservice_settings.empty() ? "off" : read_fast_hands(paths.config_dir, paths.xrservice_settings);
     }
 
     ConfFile& file(File f) { return f == File::Tracker ? tracker : driver; }
@@ -243,16 +255,18 @@ struct Page::Impl {
                 if (e.off) e.hint = "Needs Meta's motion model (the installer's optional second firmware)";
                 e.pending = pending.count("umetrack_emm") != 0;
                 rows.push_back(e);
-                // Fast hands: XRService's cameras without the controllers' frames, 45 / 60 / 90 a second (switched by
-                // fast_hands.sh, which restarts XRService alone). Controllers don't track while it's on.
+                // Fast hands: more camera frames for the hands, switched live through camtap (fast_hands.sh). 60 keeps
+                // the controllers (XRService's controller mode at that rate); 90 turns them off for the most hand
+                // frames. 45 was dropped: controller mode ignores it. One description whatever it's set to (a user who read it while off didn't know why their
+                // controllers stopped tracking at 90, 2026-12-09).
                 std::string fh = pending.count("fast_hands") ? pending["fast_hands"] : fast;
                 Row f = choice("fast_hands", "Fast hands",
-                               fh == "off" ? "Smoother, quicker hands from more camera frames. Uses more battery"
-                                           : "Controllers don't track while this is on. Higher rates use more battery",
-                               fh, {{"off", "Off"}, {"45", "45 Hz"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
+                               "More hand frames, more battery. 90 Hz turns the controllers off",
+                               fh == "45" ? std::string("off") : fh, {{"off", "Off"}, {"60", "60 Hz"}, {"90", "90 Hz"}});
                 f.pending = pending.count("fast_hands") != 0;
                 if (!paths.xrservice_settings.empty() && !hooks.fast_hands) f.off = true;
                 if (fh.rfind("mode ", 0) == 0) f.note = "XRService's settings have camera " + fh + " (set by hand)";
+                if (fh == "45") f.note = "XRService's settings have 45 Hz from an older version (no controllers): pick one";
                 rows.push_back(f);
             } else if (card.id == "hands") {
                 std::string hm = value(File::Driver, "hand_model", "ghost");
@@ -324,7 +338,9 @@ struct Page::Impl {
 
         apply_shown = !pending.empty();
         apply_note = pending.count("fast_hands")
-                         ? "Applying restarts the headset's camera service: head tracking pauses for about 15 seconds."
+                         ? (pending.size() > 1 ? "Applying switches the cameras live and restarts hand tracking: your hands "
+                                                 "drop out for a second or two."
+                                               : "Applying switches the cameras live: head tracking keeps going.")
                          : "Applying restarts hand tracking: your hands drop out for a second or two.";
         chips.clear();
         // Fast hands rides on the first chip (a chip of its own squeezed the title).
@@ -572,12 +588,8 @@ bool Page::tick(double now) {
     if (now >= d->next_poll) {
         d->next_poll = now + 0.5;
         bool a = d->tracker.poll(), b = d->driver.poll();
-        std::error_code ec;
-        auto mt = d->paths.xrservice_settings.empty() ? fs::file_time_type{}
-                                                       : fs::last_write_time(d->paths.xrservice_settings, ec);
-        if (!ec && mt != d->xrs_mtime) {
-            d->xrs_mtime = mt;
-            std::string f = read_fast_hands(d->paths.xrservice_settings);
+        if (!d->paths.xrservice_settings.empty()) {  // our fast_hands file (or XRService's, from 1.1.x): both small
+            std::string f = read_fast_hands(d->paths.config_dir, d->paths.xrservice_settings);
             if (f != d->fast) { d->fast = f; b = true; }
         }
         if (a || b) d->rebuild();

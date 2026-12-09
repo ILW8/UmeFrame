@@ -50,7 +50,8 @@ Pinches as buttons, when a game only knows controllers:
 ```
 
 1. **Camera tap**: a small library that copies the Frame's tracking camera images as Valve's own tracking service
-   receives them. It only reads; it changes nothing (see [docs/CAMTAP.md](docs/CAMTAP.md)).
+   receives them. It only reads, except when you choose **Fast hands** (below): then it also switches the cameras'
+   mode (see [docs/CAMTAP.md](docs/CAMTAP.md)).
 2. **Tracker** (`fht-trackerd`, a service on the Frame): finds hands in up to four cameras, runs a hand tracking
    model on them, follows each hand in room space and works out pinches and gestures.
 3. **SteamVR driver** (`fht`): the same driver runs in the Frame's SteamVR and in your PC's SteamVR. It turns the hand
@@ -94,6 +95,33 @@ To update, run the newer installer the same way: it reuses the models it built b
 `uninstall.bat` (Linux: `./uninstall.sh`). It asks whether to remove it from the Frame, this PC or both, and whether
 to keep your settings files for a later reinstall.
 
+### Installing or updating from the Frame itself (no PC)
+
+In a terminal on the Frame (Desktop Mode's Konsole, or SSH from any computer), this downloads the latest release's
+Frame part and installs it:
+
+```bash
+cd ~ && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/frame_install.sh \
+  && curl -fLO https://github.com/Minty245/UmeFrame/releases/latest/download/fht-frame.tar.gz \
+  && bash frame_install.sh install-prebuilt fht-frame.tar.gz; rm -f fht-frame.tar.gz
+```
+
+Then restart SteamVR on the Frame (or add `--restart-steamvr` to the last line). It keeps your settings and the
+models you have, so it's the quick way to **update**.
+
+**No PC at all?** The models can be built on the Frame itself, in a few minutes: measured on a Frame, downloads
+included, UmeTrack's took about 1.5 minutes and Meta's (with UmeTrack's) about 2.5. It needs about 1 GB of downloads the first
+time and ~1.3 GB of space for the build tools. (With a PC, the PC installer does the same and also sets up hands in
+PC games.) The installer offers it on a first install, or add an option to the last line:
+
+- `--build-models umetrack`: UmeTrack's models, from Meta's public release.
+- `--build-models meta --firmware <your firmware archive's base URL>`: Meta's Quest 3 models from firmware you
+  provide (UmeTrack's are built too, as the fallback). `--firmware-zip <zip>` (once per file) takes firmware zips
+  you already have instead.
+
+Do it while you're not playing. Later updates keep the models, so it's a one-time step. It installs nothing on a PC, so hands in PC games over
+Steam Link still need the PC installer.
+
 ## Using it
 
 **Gestures**
@@ -112,6 +140,26 @@ to your hand a second or two after you put it down and your hand is in view.
 **Settings page**: open **UmeFrame** from your apps on the Frame, or from the SteamVR dashboard's window list.
 Tracking on/off, which models, the hand model and its colour, which hand opens the dashboard, the laser direction,
 and whether your hands or your controllers come first while streaming to a PC. Most changes apply straight away.
+
+**Fast hands** (settings page, Tracking): more camera frames for your hands, so they track smoother and quicker,
+for some extra battery. It switches live: head tracking keeps going.
+
+| Fast hands | Hands | Controllers |
+|---|---|---|
+| Off | 30 frames a second | Tracked as usual |
+| 60 Hz | 60 frames a second | Tracked |
+| 90 Hz | 90 frames a second | **Not tracked** (the cameras stop taking the controllers' frames) |
+
+Streaming to a PC? 60 Hz gives the smoothest hands there.
+
+How it works, so you know what it touches: the Frame's tracking service (Valve's XRService) can switch its cameras
+between modes and frame rates while it runs, but only from inside, through its own hidden dashboard. When you choose
+Fast hands, the camera tap (which already runs inside XRService) calls those same two functions, and also sets the
+camera mode XRService has configured, **in XRService's memory only**, so XRService doesn't switch it straight back.
+Nothing in Valve's files changes: when XRService restarts it starts from its own settings, and the camera tap applies
+your choice again a few seconds later. It only does this on the exact XRService version it was made for (checked
+before every switch); on any other version it does nothing and Fast hands falls back to editing XRService's settings
+file and restarting it (head tracking pauses ~15 s). Until you choose Fast hands, none of this runs.
 
 **Settings files**, for everything else (each setting is explained in the file):
 - On the Frame: `~/.config/frame-hand-tracking/handtracking.conf` (tracking) and `~/.config/frame-hand-tracking/driver.txt` (SteamVR driver, hand model).

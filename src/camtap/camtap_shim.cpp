@@ -12,6 +12,8 @@
 //  - The only file it writes is its own marker, /run/user/<uid>/fht-camtap.loaded (and one line there on the first
 //    refused buffer, below).
 //  - FHT_CAMTAP=0 in the environment disables it completely.
+//  - Exception, opt-in only: camtap_modeswitch.cpp (live camera-mode switch, a test) runs only if
+//    ~/.config/frame-hand-tracking/camtap_modeswitch exists; it does change XRService's camera mode, on command.
 //
 // Nothing is kept per fd: everything a frame needs comes with the VIDIOC_DQBUF that delivers it (the buffer's index,
 // lengths and offsets, and for buffers XRService queued as dma-bufs, their fds, which the kernel reports back), plus
@@ -36,6 +38,10 @@
 #include <mutex>
 
 #include "camtap/camtap_protocol.h"
+
+namespace fht::camtap {
+void start_modeswitch();  // camtap_modeswitch.cpp: Fast hands, switched live inside XRService
+}
 
 using namespace fht::camtap;
 
@@ -297,6 +303,7 @@ extern "C" __attribute__((visibility("default"))) int ioctl(int fd, unsigned lon
     va_end(ap);
     if (!real_ioctl) real_ioctl = reinterpret_cast<ioctl_fn>(dlsym(RTLD_NEXT, "ioctl"));
     int ret = real_ioctl(fd, req, arg);
+    if (active && ret == 0 && req == VIDIOC_DQBUF) fht::camtap::start_modeswitch();  // once
     if (active && ret == 0) {
         int saved = errno;
         after_ioctl(fd, req, arg);

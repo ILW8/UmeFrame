@@ -8,6 +8,8 @@
 #                    [--camtap | --no-camtap]   (default: asks whether to turn the camera tap on, if it isn't yet)
 #                    [--hand-glb <name.glb>] [--hand-model <name>]   (a hand model you made, e.g. from your copy of The
 #                    Lab: copied to ~/.config/frame-hand-tracking/hands/; --hand-model sets hand_model in driver.txt)
+#                    [--build-models umetrack|meta] [--firmware <archive base URL>] [--firmware-zip <zip or URL>]...
+#                    (build the models here on the Frame, for people without a PC: see build_models_here below)
 #   frame_install.sh install-prebuilt <fht-frame.tar.gz> [same options]
 #       install-prebuilt: a release's ready-built Frame bundle (release/make_frame_bundle.sh): nothing is compiled here,
 #       so cmake and g++ aren't needed on the Frame.
@@ -146,12 +148,88 @@ restart_steamvr() {
     systemctl --user restart steamvr.service || say "Couldn't restart steamvr.service; restart SteamVR yourself."
 }
 
+# ---- Building the tracking models here, without a PC (2026-12-08: a user has no PC). The PC installer normally builds
+# them (fht_install.py: same scripts, same pinned packages); this does the same on the Frame: uv (a standalone Python
+# manager), Python 3.12 and requirements.txt's exact packages (all have aarch64 Linux wheels), then
+#   UmeTrack: tools/umetrack/build_umetrack.py (Meta's public release, CC BY-NC: fetched from Meta's GitHub here)
+#   Meta:     docs/meta_runtime/tools/fetch_and_build.py from firmware the user points at (--firmware / --firmware-zip)
+# and split_backbone.py, packed like the PC's packages so the install below unpacks them the usual way.
+# ~1 GB of downloads the first time (PyTorch is most of it); UmeTrack's took 93 s on Minty's Frame, downloads and
+# packages included, and both with Meta's 151 s, ~375 MB of firmware fetched (2026-12-08). Meta's outputs matched the
+# tested build byte for byte; UmeTrack's int8 files differ by rounding only (ONNX vs PyTorch 0.0001 mm). Python
+# and packages are kept in
+# $MB (removed with the rest by uninstall), downloads in $MBCACHE (kept, so a retry is quick; removed by --purge).
+UV_VERSION=0.11.32   # keep in step with .github/workflows/release.yml
+MB="$ROOT/modelbuild"
+MBCACHE="$HOME/.cache/fht-modelbuild"
+
+model_python() {
+    local uv="$MB/bin/uv" arch
+    export UV_CACHE_DIR="$MBCACHE/uv" UV_PYTHON_INSTALL_DIR="$MB/python"
+    if [ ! -x "$uv" ]; then
+        arch=$(uname -m)
+        local name="uv-$arch-unknown-linux-gnu.tar.gz" url="https://github.com/astral-sh/uv/releases/download/$UV_VERSION"
+        say "Getting uv $UV_VERSION (sets up Python for the model build)"
+        mkdir -p "$MB/bin" "$MBCACHE"
+        curl -fsSL -o "$MBCACHE/$name" "$url/$name" && curl -fsSL -o "$MBCACHE/$name.sha256" "$url/$name.sha256" \
+            || die "Couldn't download uv from GitHub"
+        (cd "$MBCACHE" && sha256sum -c "$name.sha256" >/dev/null) || die "uv download didn't match its checksum"
+        tar -xzf "$MBCACHE/$name" -C "$MB/bin" --strip-components=1 || die "Couldn't unpack uv"
+    fi
+    if [ ! -x "$MB/venv/bin/python" ]; then
+        say "Setting up Python 3.12 for the model build (first time only)"
+        "$uv" venv --quiet --python 3.12 "$MB/venv" || die "Couldn't set up Python (uv venv failed; see above)"
+    fi
+    "$MB/venv/bin/python" -c 'import torch' 2>/dev/null ||
+        say "Installing the model-build packages: PyTorch (CPU), onnx, onnxruntime and a few more (~1 GB, first time only)"
+    "$uv" pip install --quiet --python "$MB/venv/bin/python" --torch-backend cpu -r "$SRC/requirements.txt" ||
+        die "Installing the Python packages failed (see above)"
+    PY="$MB/venv/bin/python"
+}
+
+pack_stage() {  # pack_stage <stage dir> <out.tar.gz>: like the PC installer's packages (BUILT left out)
+    "$PY" "$SRC/tools/umetrack/split_backbone.py" "$1" ||
+        say "Couldn't split off the image backbones (see above): those networks will run in ONNX Runtime alone (slower)"
+    tar -czf "$2" -C "$1" --exclude=BUILT . || die "Couldn't pack the models in $1"
+}
+
+build_models_here() {  # build_models_here umetrack|meta: sets ume_tar (and meta_tar)
+    say "Building the models on the Frame (a few minutes: UmeTrack's ~1.5, with Meta's ~2.5, downloads included)."
+    [ -f "$SRC/requirements.txt" ] && [ -f "$SRC/tools/umetrack/build_umetrack.py" ] ||
+        die "This package has no model build scripts (an older release?): build the models with the PC installer"
+    command -v curl >/dev/null || die "curl is needed to build the models here"
+    model_python
+    say "Building UmeTrack's models from Meta's public UmeTrack release (downloads ~105 MB the first time; a few minutes)"
+    rm -rf "$MBCACHE/umetrack-stage"
+    "$PY" "$SRC/tools/umetrack/build_umetrack.py" --work "$MBCACHE/umetrack-build" --stage "$MBCACHE/umetrack-stage" &&
+        [ -f "$MBCACHE/umetrack-stage/umetrack_1view_int8.onnx" ] ||
+        die "Building UmeTrack's models failed (see above). Downloads are kept in $MBCACHE, so a retry is quicker."
+    pack_stage "$MBCACHE/umetrack-stage" "$MBCACHE/fht-umetrack-models.tar.gz"
+    ume_tar="$MBCACHE/fht-umetrack-models.tar.gz"
+    if [ "$1" = meta ]; then
+        [ ${#firmware_args[@]} -gt 0 ] ||
+            die "Meta's models need your Quest 3 firmware: --firmware <your archive's base URL> or --firmware-zip <zip>"
+        say "Building Meta's models from your firmware (a few minutes; Meta's weights stay on this Frame)"
+        rm -rf "$MBCACHE/meta-stage"
+        PYTHONWARNINGS=ignore "$PY" "$SRC/docs/meta_runtime/tools/fetch_and_build.py" "${firmware_args[@]}" \
+            --out "$MBCACHE/meta-build" --stage "$MBCACHE/meta-stage" &&
+            [ -f "$MBCACHE/meta-stage/fwdpe_1view_int8.onnx" ] ||
+            die "Building Meta's models failed (see above). Downloads are kept in $MBCACHE, so a retry is quicker."
+        pack_stage "$MBCACHE/meta-stage" "$MBCACHE/fht-meta-models.tar.gz"
+        chmod 600 "$MBCACHE/fht-meta-models.tar.gz"
+        meta_tar="$MBCACHE/fht-meta-models.tar.gz"
+    fi
+    "$MB/bin/uv" cache clean --quiet 2>/dev/null || true  # the downloaded wheels (~1 GB): installed already
+    say "Models built on the Frame"
+}
+
 cmd=${1:-}
 case "$cmd" in
 install|install-prebuilt)
     prebuilt=0; [ "$cmd" = install-prebuilt ] && prebuilt=1
     tarball=${2:-}; [ -f "$tarball" ] || die "usage: $0 $cmd <$([ $prebuilt = 1 ] && echo fht-frame || echo source).tar.gz> [--restart-steamvr] [--models mediapipe|umetrack|meta] [--meta-models <tar.gz>] [--umetrack-models <tar.gz>]"
-    restart=0; models=""; meta_tar=""; ume_tar=""; camtap=ask; hand_glb=""; hand_model=""
+    restart=0; models=""; meta_tar=""; ume_tar=""; camtap=ask; hand_glb=""; hand_model=""; build_models=""
+    firmware_args=()
     shift 2
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -163,11 +241,16 @@ install|install-prebuilt)
             --umetrack-models) ume_tar=${2:-}; shift ;;
             --hand-glb) hand_glb=${2:-}; shift ;;
             --hand-model) hand_model=${2:-}; shift ;;
+            --build-models) build_models=${2:-}; shift ;;
+            --firmware) firmware_args+=(--archive "${2:-}"); shift ;;
+            --firmware-zip) firmware_args+=(--zip "${2:-}"); shift ;;
             *) die "unknown option: $1" ;;
         esac
         shift
     done
     case "$models" in ""|mediapipe|umetrack|meta) ;; *) die "--models must be mediapipe, umetrack or meta" ;; esac
+    case "$build_models" in ""|umetrack|meta) ;; *) die "--build-models must be umetrack or meta" ;; esac
+    [ -z "$build_models" ] || [ -n "$models" ] || models=$build_models
     [ -z "$meta_tar" ] || [ -f "$meta_tar" ] || die "Meta models package not found: $meta_tar"
     [ -z "$ume_tar" ] || [ -f "$ume_tar" ] || die "UmeTrack models package not found: $ume_tar"
     [ -z "$hand_glb" ] || [ -f "$hand_glb" ] || die "Hand model not found: $hand_glb"
@@ -194,6 +277,19 @@ install|install-prebuilt)
         say "ncnn: $NCNN_DIR (built once per ncnn version, ~3 minutes)"
         bash "$SRC/installer/build_ncnn.sh" "$NCNN_DIR" || say "Couldn't build ncnn: the tracker will run the whole network in ONNX Runtime"
     fi
+    # No PC: build the models here (--build-models), or offer it when this Frame has none and someone is at the keyboard
+    # running this by hand (the PC installer always passes --camtap / --no-camtap and --models, so it's never asked).
+    if [ -z "$build_models" ] && [ -z "$ume_tar" ] && [ -z "$meta_tar" ] && [ -t 0 ] && [ "$camtap" = ask ] &&
+        [ -z "$models" ] &&
+        ! ls "$MODELS_DIR"/umetrack/*_1view_int8.onnx >/dev/null 2>&1; then
+        say "This Frame has no UmeTrack or Meta models yet, so it would track with MediaPipe alone (lighter, less"
+        say "accurate). UmeTrack's models can be built here: a couple of minutes and ~1 GB of downloads the first time."
+        say "(Meta's: run again with --build-models meta --firmware <your archive's base URL>.)"
+        read -r -p "[fht] Build UmeTrack's models on the Frame now? [y/N] " a || a=""
+        case "$a" in [yY]*) build_models=umetrack; [ -n "$models" ] || models=umetrack ;; esac
+    fi
+    [ -z "$build_models" ] || build_models_here "$build_models"
+
     mkdir -p "$MODELS_DIR"
     if [ -d "$SRC/third_party/mediapipe" ]; then  # MediaPipe models ship with the source (Apache-2.0)
         mkdir -p "$MODELS_DIR/mediapipe"
@@ -331,7 +427,7 @@ DESKTOP
         say "Settings page: UmeFrame in your apps (or run $ROOT/bin/fht_settings); it opens in the SteamVR dashboard"
     fi
     if [ -f "$SRC/tools/frame_cams.sh" ]; then
-        for t in frame_cams.sh fast_hands.sh frame_cam4_test.sh frame_calib_probe.sh; do
+        for t in frame_cams.sh fast_hands.sh camera_switch.sh frame_cam4_test.sh frame_calib_probe.sh; do
             [ -f "$SRC/tools/$t" ] && install -m 755 "$SRC/tools/$t" "$ROOT/bin/$t"
         done
     fi
@@ -460,8 +556,12 @@ uninstall)
     systemctl --user disable --now fht-trackerd fht-settings 2>/dev/null || true  # fht-settings: older versions' service
     rm -f "$HOME/.config/systemd/user/fht-trackerd.service" "$HOME/.config/systemd/user/fht-settings.service" \
           "$HOME/.local/share/applications/fht-settings.desktop"
+    # Fast hands: back to the normal camera mode now, live through camtap (while it still runs), so XRService doesn't
+    # stay in it until its next start.
+    fifo="/run/user/$(id -u)/fht-camtap.ctl"
+    [ -p "$fifo" ] && timeout 2 bash -c 'printf "fast off\n" > "$1"' _ "$fifo" 2>/dev/null || true
     camtap_off
-    # Fast hands: put XRService's cameras back to normal (only our two keys; applies when SteamVR next starts it).
+    # And in XRService's settings file, what 1.1.x put there (only our two keys; applies when SteamVR next starts it).
     [ -x "$ROOT/bin/fast_hands.sh" ] && "$ROOT/bin/fast_hands.sh" off --no-restart >/dev/null 2>&1 || true
     register removedriver || true
     rm -rf "$ROOT"
@@ -470,7 +570,7 @@ uninstall)
         case "$a" in --purge) purge=1 ;; --restart-steamvr) rs=1 ;; esac
     done
     if [ $purge = 1 ]; then
-        rm -rf "$CONF" "$HOME/.cache/fht-install"  # (this script may run from there: bash keeps it open)
+        rm -rf "$CONF" "$HOME/.cache/fht-install" "$MBCACHE"  # (this script may run from there: bash keeps it open)
         if [ -f "$HOME/.ssh/authorized_keys" ] && grep -q ' frame-hand-tracking$' "$HOME/.ssh/authorized_keys"; then
             grep -v ' frame-hand-tracking$' "$HOME/.ssh/authorized_keys" > "$HOME/.ssh/authorized_keys.fht" || true
             chmod 600 "$HOME/.ssh/authorized_keys.fht" && mv "$HOME/.ssh/authorized_keys.fht" "$HOME/.ssh/authorized_keys"

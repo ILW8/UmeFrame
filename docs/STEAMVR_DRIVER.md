@@ -15,7 +15,8 @@ The driver adds two controllers, `FHT-HAND-L` and `FHT-HAND-R` (controller type 
 | `/input/index_pinch` … `/input/pinky_pinch` (value, click) | Thumb-to-fingertip pinches |
 | `/input/grip` (value, click) | Fist (middle, ring, little curl) |
 | `/input/system/click` | Dashboard gesture (palm to the eyes + pinch) |
-| `/pose/raw`, `/pose/tip`, `/pose/grip` | The aim ray (laser pointer) |
+| `/pose/raw`, `/pose/tip` | The aim ray (laser pointer) |
+| `/pose/grip`, `/pose/openxr_grip`, `/pose/openxr_aim` | OpenXR's grip (`/pose/grip` is what SteamVR's generated OpenXR bindings use) (from the palm joint, fitted in Beat Saber and checked in Cubism: 40 mm to the palm side, 7 mm to the thumb side, 50 mm towards the fingers, turned 55 degrees so the handle runs across the palm; `grip_offset` / `grip_turn` nudge it live) and aim (as `/pose/tip`). For games that see a controller whose model isn't simulated (Frame controllers): SteamVR otherwise takes the grip from the controller model, and ours has none |
 
 Dashboard bindings: index pinch = click (and switches the laser to that hand), pinky pinch = right click, system =
 `ToggleDashboard`. The render model defaults to an invisible one (`render_model` in `driver.txt`, swapped live).

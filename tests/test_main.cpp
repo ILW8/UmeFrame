@@ -970,6 +970,69 @@ static void test_frame_sets() {
     int us = 0;
     for (int i = 0; i < 10; ++i) us += u.classify(0, i * 30'000'000LL, 80.0f) == FrameKind::Scene;
     CHECK(us == 9);
+
+    // Controller mode at a higher SLAM rate: cameras 0 and 1 give a scene frame every moment, camera 2 a scene frame
+    // only every other moment (a controller frame in between). Each set is emitted as soon as its moment is complete
+    // (not 20 ms later), and none counts as partial.
+    FrameSetBuilder h(3);
+    std::vector<std::pair<int64_t, int64_t>> emitted;  // (set time, newest frame seen when emitted)
+    int64_t newest = 0;
+    auto hout = [&](const FrameSet& s) { emitted.push_back({s.timestamp_ns, newest}); };
+    for (int i = 0; i < 12; ++i) {
+        int64_t ts = 2'000'000'000LL + i * 16'666'667LL;
+        newest = ts;
+        h.add(SetMember{0, ts, 1}, hout);
+        h.add(SetMember{1, ts + 200'000, 2}, hout);
+        newest = ts + 400'000;
+        if (i % 2 == 0) h.add(SetMember{2, ts + 400'000, 3}, hout);
+        else h.absent(2, ts + 400'000, hout);
+    }
+    CHECK(emitted.size() == 12);
+    CHECK(h.partial_sets() == 6 && h.full_sets() == 6);  // 2 of 3 cameras: partial, but emitted at once
+    for (auto& [st, when] : emitted) CHECK(when - st < 1'000'000);
+    // Every camera on a controller frame at once (the Frame's normal mode): nothing emitted for that moment.
+    FrameSetBuilder n(2);
+    int got = 0;
+    auto nout = [&](const FrameSet&) { ++got; };
+    n.absent(0, 5'000'000'000LL, nout);
+    n.absent(1, 5'000'200'000LL, nout);
+    n.add(SetMember{0, 5'030'000'000LL, 1}, nout);
+    n.add(SetMember{1, 5'030'200'000LL, 2}, nout);
+    CHECK(got == 1);
+
+    // The real pattern (Minty's dump, 2026-12-09, controller mode at 60): lower cameras 0 and 1 repeat controller,
+    // scene, scene (8.4 / 8.4 / 16.7 ms), the upper camera 2 scene, controller (25.1 / 8.4). Its scene frame lines up
+    // with one of the lower ones (both alignments tried). Once the rhythms are learnt, no set may wait for camera 2.
+    for (int align = 0; align < 2; ++align) {
+        FrameSetBuilder r(3);
+        struct F { int64_t ts; int cam; bool scene; };
+        std::vector<F> fs;
+        const int64_t cyc = 33'400'000, base = 3'000'000'000LL;
+        const int64_t up_s = align ? 8'400'000 : 25'100'000;  // which lower scene frame the upper one lines up with
+        for (int c = 0; c < 40; ++c) {
+            int64_t t0 = base + c * cyc;
+            for (int cam = 0; cam < 2; ++cam) {
+                fs.push_back({t0 + cam * 100'000, cam, false});
+                fs.push_back({t0 + 8'400'000 + cam * 100'000, cam, true});
+                fs.push_back({t0 + 25'100'000 + cam * 100'000, cam, true});
+            }
+            fs.push_back({t0 + up_s + 200'000, 2, true});
+            fs.push_back({t0 + up_s + 8'400'000 + 200'000, 2, false});
+        }
+        std::sort(fs.begin(), fs.end(), [](const F& a, const F& b) { return a.ts < b.ts; });
+        int64_t now = 0, worst = 0;
+        int n = 0;
+        auto rout = [&](const FrameSet& st) {
+            if (st.timestamp_ns > base + 10 * cyc) worst = std::max(worst, now - st.timestamp_ns), ++n;
+        };
+        for (auto& f : fs) {
+            now = f.ts;
+            if (f.scene) r.add(SetMember{f.cam, f.ts, 1}, rout);
+            else r.absent(f.cam, f.ts, rout);
+        }
+        CHECK(n >= 55);              // 60 sets a second: two per 33.4 ms cycle
+        CHECK(worst < 1'000'000);    // each out within a millisecond of its last frame, not 20 ms later
+    }
 }
 
 // The Frame's combo-mode PHY: one csiphy carries a slam and an upper camera (sink 0 -> source 1, sink 2 -> source 3).

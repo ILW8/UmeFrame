@@ -56,29 +56,82 @@ FrameKind ExposureClassifier::classify(int camera, int64_t ts, float mean) {
     return k;
 }
 
-void FrameSetBuilder::add(const SetMember& m, const std::function<void(const FrameSet&)>& out) {
-    // Join an open set taken at the same moment that doesn't have this camera yet.
-    FrameSet* target = nullptr;
-    for (auto& s : open_) {
-        if (std::llabs(s.timestamp_ns - m.timestamp_ns) > kSameMomentNs) continue;
-        bool has = std::any_of(s.members.begin(), s.members.end(), [&](const SetMember& x) { return x.camera == m.camera; });
-        if (!has) { target = &s; break; }
+namespace {
+// The open set taken at the same moment that has nothing from this camera yet (or a new one).
+FrameSet& set_for(std::vector<FrameSet>& open, int camera, int64_t ts) {
+    for (auto& s : open) {
+        if (std::llabs(s.timestamp_ns - ts) > FrameSetBuilder::kSameMomentNs) continue;
+        bool has = std::any_of(s.members.begin(), s.members.end(), [&](const SetMember& x) { return x.camera == camera; }) ||
+                   std::find(s.absent.begin(), s.absent.end(), camera) != s.absent.end();
+        if (!has) return s;
     }
-    if (!target) {
-        open_.push_back(FrameSet{m.timestamp_ns, {}});
-        target = &open_.back();
-    }
-    target->members.push_back(m);
-    target->timestamp_ns = std::min(target->timestamp_ns, m.timestamp_ns);
+    open.push_back(FrameSet{ts, {}, {}});
+    return open.back();
+}
+}  // namespace
 
-    // Emit finished sets, oldest first.
+void FrameSetBuilder::note(int camera, int64_t ts) {
+    Rhythm& r = rhythm_[camera];
+    if (r.last_ts && ts > r.last_ts) {
+        if (r.n == 6) {
+            for (int i = 1; i < 6; ++i) r.gaps[i - 1] = r.gaps[i];
+            r.n = 5;
+        }
+        r.gaps[r.n++] = ts - r.last_ts;
+    } else if (r.last_ts && ts < r.last_ts) {
+        r.n = 0;  // time went back (a reconnect): start over
+    }
+    r.last_ts = ts;
+}
+
+int64_t FrameSetBuilder::next_due(const Rhythm& r) const {
+    // The shortest period (in gaps) that the last gaps repeat with, within 1.5 ms, seen at least twice over.
+    for (int p = 1; p <= 3; ++p) {
+        if (r.n < 2 * p + 1) continue;
+        bool steady = true;
+        for (int i = p; i < r.n && steady; ++i) steady = std::llabs(r.gaps[i] - r.gaps[i - p]) < 1'500'000;
+        if (steady) return r.last_ts + r.gaps[r.n - p];
+    }
+    return 0;
+}
+
+void FrameSetBuilder::add(const SetMember& m, const std::function<void(const FrameSet&)>& out) {
+    note(m.camera, m.timestamp_ns);
+    FrameSet& target = set_for(open_, m.camera, m.timestamp_ns);
+    if (target.members.empty()) target.timestamp_ns = m.timestamp_ns;  // a set of absences only so far
+    target.members.push_back(m);
+    target.timestamp_ns = std::min(target.timestamp_ns, m.timestamp_ns);
+    flush(m.timestamp_ns, out);
+}
+
+void FrameSetBuilder::absent(int camera, int64_t ts, const std::function<void(const FrameSet&)>& out) {
+    note(camera, ts);
+    set_for(open_, camera, ts).absent.push_back(camera);
+    flush(ts, out);
+}
+
+void FrameSetBuilder::flush(int64_t newest, const std::function<void(const FrameSet&)>& out) {
+    // Emit finished sets, oldest first: every camera in (a frame, or a non-scene frame at that moment), or stale.
+    // A set of absences only (every camera took a controller frame) is just dropped.
     std::sort(open_.begin(), open_.end(), [](const FrameSet& a, const FrameSet& b) { return a.timestamp_ns < b.timestamp_ns; });
     for (auto it = open_.begin(); it != open_.end();) {
-        bool full = static_cast<int>(it->members.size()) >= expected_;
-        bool stale = m.timestamp_ns - it->timestamp_ns > kMaxWaitNs;
-        if (full || stale) {
-            (full ? full_ : partial_)++;
-            out(*it);
+        int accounted = static_cast<int>(it->members.size() + it->absent.size());
+        // Cameras with nothing due at this moment: already past it, or next frame due after it (steady rhythm).
+        for (auto& [cam, r] : rhythm_) {
+            if (accounted >= expected_) break;
+            bool in = std::any_of(it->members.begin(), it->members.end(), [&](const SetMember& x) { return x.camera == cam; }) ||
+                      std::find(it->absent.begin(), it->absent.end(), cam) != it->absent.end();
+            if (in || newest - r.last_ts > 1'000'000'000) continue;  // in the set, or not running
+            int64_t due = next_due(r);
+            if (r.last_ts > it->timestamp_ns + kSameMomentNs || (due && due > it->timestamp_ns + kSameMomentNs)) ++accounted;
+        }
+        bool done = accounted >= expected_;
+        bool stale = newest - it->timestamp_ns > kMaxWaitNs;
+        if (done || stale) {
+            if (!it->members.empty()) {
+                (static_cast<int>(it->members.size()) >= expected_ ? full_ : partial_)++;
+                out(*it);
+            }
             it = open_.erase(it);
         } else {
             ++it;

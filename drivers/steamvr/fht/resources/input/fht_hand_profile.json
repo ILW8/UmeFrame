@@ -112,6 +112,17 @@
         62
       ]
     },
+    "/pose/openxr_grip": {
+      "type": "pose",
+      "binding_image_point": [
+        50,
+        62
+      ]
+    },
+    "/pose/openxr_aim": {
+      "type": "pose",
+      "binding_image_point": [34, 18]
+    },
     "/input/thumb_tap": {
       "type": "button",
       "click": true,

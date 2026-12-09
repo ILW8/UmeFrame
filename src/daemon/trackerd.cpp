@@ -914,7 +914,11 @@ int main(int argc, char** argv) {
                 cc.bright[kind] += sum_last;
             }
             if (k == FrameKind::Dark) ++dark;
-            if (k != FrameKind::Scene) return;
+            if (k != FrameKind::Scene) {
+                // Nothing from this camera at this moment: a set taken now needn't wait for it.
+                builder.absent(cam, t.timestamp_ns, emit);
+                return;
+            }
             ++scene;
             last_seen[cam] = Clock::now();
             // Copy now: XRService reuses the buffer as soon as it re-queues it.

@@ -256,13 +256,13 @@ int run_app(const std::string& assets, Paths paths, bool raw) {
     hooks.restart_tracker = [] { return systemctl({"--no-block", "restart", "fht-trackerd"}) == 0; };
     hooks.fast_hands = [](const std::string& rate) {
         // fast_hands.sh next to this app, as its own transient systemd unit (not one of SteamVR's processes, so nothing
-        // SteamVR does to its own stops it halfway; it restarts XRService).
+        // SteamVR does to its own stops it halfway). It switches live through camtap, or restarts XRService if it can't.
         std::string script = exe_dir() + "/fast_hands.sh";
         if (access(script.c_str(), X_OK) != 0) return false;
         std::vector<std::string> args = {"--no-block", "--collect", "--quiet", "--unit=fht-fast-hands-" + std::to_string(getpid()),
                                          script};
-        if (rate == "off") args.push_back("off");
-        else { args.push_back("on"); args.push_back(rate); }
+        args.push_back("set");
+        args.push_back(rate);
         pid_t pid = fork();
         if (pid < 0) return false;
         if (pid == 0) {

@@ -102,6 +102,35 @@ auto update_pose_component(In* in, vr::VRInputComponentHandle_t h, const vr::Hmd
 template <class In>
 void update_pose_component(In*, vr::VRInputComponentHandle_t, const vr::HmdMatrix34_t*, long) {}
 
+// OpenXR's grip pose from the hand: in the palm, -Z along the fingers (where a pointed index finger points), +X
+// through the palm (out of the back of the hand for the right hand, out of the palm for the left), +Y out of the top
+// of the fist (thumb side). That's the palm joint turned 90 degrees about its own Z, moved 25 mm to the palm side
+// (where a controller's handle would be). Then grip_offset (mm) and grip_turn (degrees), in the grip's own axes, as
+// for the right hand; the left hand gets the mirror image (x offset, y and z turns negated).
+Pose openxr_grip(const HandState& hs, Vec3 off_mm, Vec3 turn_deg) {
+    const Pose& palm = hs.joints[static_cast<int>(Joint::Palm)].pose;
+    const bool right = hs.side == Side::Right;
+    const float h = 0.70710678f;
+    const Quat base = right ? Quat{h, 0, 0, h} : Quat{h, 0, 0, -h};
+    if (!right) {
+        off_mm.x = -off_mm.x;
+        turn_deg.y = -turn_deg.y;
+        turn_deg.z = -turn_deg.z;
+    }
+    auto turn = [](Vec3 axis, float deg) {
+        float a = deg * 0.00872665f;
+        return Quat{std::cos(a), axis.x * std::sin(a), axis.y * std::sin(a), axis.z * std::sin(a)};
+    };
+    // Fitted by Minty in Beat Saber, checked in Cubism (2026-12-09): 15 mm further to the palm side, 7 mm to the thumb
+    // side, 50 mm towards the fingers, turned 55 degrees about x (the handle across the palm rather than along the
+    // forearm). The settings nudge from there.
+    const Vec3 fit_mm{right ? -15.0f : 15.0f, 7.0f, -50.0f};
+    Quat q = palm.orientation * base;
+    Vec3 pos = palm.position + rotate(palm.orientation, Vec3{0, -0.025f, 0}) + rotate(q, (fit_mm + off_mm) * 0.001f);
+    q = q * turn({1, 0, 0}, 55.0f) * turn({1, 0, 0}, turn_deg.x) * turn({0, 1, 0}, turn_deg.y) * turn({0, 0, 1}, turn_deg.z);
+    return {pos, q};
+}
+
 // `p` in `base`'s frame, as a 3x4 matrix (rotation, then position).
 vr::HmdMatrix34_t relative_matrix(const Pose& base, const Pose& p) {
     Quat inv = conjugate(base.orientation);
@@ -269,6 +298,15 @@ public:
             nullptr, 0, &skeleton_);
         if (e != vr::VRInputError_None) log("CreateSkeletonComponent failed (%d) for %s", e, serial());
         tip_ok_ = create_pose_component(in, c, "/pose/tip", &tip_, 0);
+        // OpenXR's grip and aim poses for games that see a controller with no model of its own (a Frame controller:
+        // SteamVR takes the grip from the controller model, and ours has none, so it fell back to the device pose,
+        // where an Index controller's tracking point would be: controllers sat in front of the hand, Minty 2026-12-09).
+        // SteamVR's generated OpenXR bindings ask for /pose/grip (Cubism's Frame controller binding), so that too.
+        xr_ok_ = tip_ok_ && create_pose_component(in, c, "/pose/grip", &grip_, 0) &&
+                 create_pose_component(in, c, "/pose/openxr_grip", &xr_grip_, 0) &&
+                 create_pose_component(in, c, "/pose/openxr_aim", &xr_aim_, 0);
+        log("%s OpenXR grip and aim: %s", serial(),
+            xr_ok_ ? "our own (/pose/grip, /pose/openxr_grip: the palm; /pose/openxr_aim: as /pose/tip)" : "not available");
         log("%s laser: %s", serial(), tip_ok_ ? "on /pose/tip (the device pose stays the hand's own)"
                                               : "the device pose (this SteamVR or build has no pose components)");
         return vr::VRInitError_None;
@@ -446,9 +484,20 @@ public:
             const bool laser_on_tip = tip_ok_ && device_mode_ != DeviceMode::Aim;
             const bool hand_dev = index_pose || laser_on_tip;
             const Pose dev = hand_dev ? index_device_pose(hs, fix_, index_offset_mm_, index_turn_deg_) : aim;
+            // In a game, /pose/tip is the laser too (OpenXR's aim pose and most games' pointer come from it). It used
+            // to be the device pose there, whose forward axis (an Index controller's raw pose) points down the handle:
+            // lasers came out at ~90 degrees to the hand in games without hand support (users, 2026-12-08). Now Meta's
+            // pointer ray there as well (game_laser = pointer), unless device_pose = index or game_laser = hand.
+            const bool tip_aim = laser_on_tip && (!index_pose || (game_laser_aim_ && device_mode_ == DeviceMode::Auto));
             if (tip_ok_) {
-                const vr::HmdMatrix34_t tip = relative_matrix(dev, laser_on_tip && !index_pose ? aim : dev);
+                const vr::HmdMatrix34_t tip = relative_matrix(dev, tip_aim ? aim : dev);
                 update_pose_component(vr::VRDriverInput(), tip_, &tip, 0);
+                if (xr_ok_) {
+                    const vr::HmdMatrix34_t grip = relative_matrix(dev, openxr_grip(hs, grip_offset_mm_, grip_turn_deg_));
+                    update_pose_component(vr::VRDriverInput(), grip_, &grip, 0);
+                    update_pose_component(vr::VRDriverInput(), xr_grip_, &grip, 0);
+                    update_pose_component(vr::VRDriverInput(), xr_aim_, &tip, 0);
+                }
             }
             const char* why = device_mode_ != DeviceMode::Auto ? "device_pose setting"
                             : !shown_known_                    ? (dashboard_ ? "dashboard open (events)" : "dashboard closed (events)")
@@ -457,7 +506,7 @@ public:
                                                                : "no game running";
             if (index_pose != last_index_pose_ || why != last_pose_why_) {
                 log("%s %s (%s)", serial(),
-                    laser_on_tip ? (index_pose ? "laser on the hand (/pose/tip = device pose)" : "laser on Meta's pointer ray (/pose/tip)")
+                    laser_on_tip ? (tip_aim ? "laser on Meta's pointer ray (/pose/tip)" : "laser on the hand (/pose/tip = device pose)")
                                  : index_pose ? "device pose: an Index controller's" : "device pose: the laser's",
                     why);
                 last_index_pose_ = index_pose;
@@ -733,6 +782,12 @@ public:
         index_offset_mm_ = offset_mm;
         index_turn_deg_ = turn_deg;
     }
+    void set_game_laser(bool pointer) { game_laser_aim_ = pointer; }
+    void set_grip(Vec3 offset_mm, Vec3 turn_deg) {
+        grip_offset_mm_ = offset_mm;
+        grip_turn_deg_ = turn_deg;
+    }
+    void set_point_click(bool on) { point_click_ = on; }
     void set_dashboard(bool open) { dashboard_ = open; }
     // From fht_handview (SteamVR's own answer): known = heard from it lately.
     void set_shown(bool known, bool dashboard, bool game) { shown_known_ = known, shown_dash_ = dashboard, shown_game_ = game; }
@@ -1126,7 +1181,13 @@ private:
     std::string render_model_ = "{fht}fht_hand_invisible";
     bool last_system_ = false, system_button_ = true;
     vr::VRInputComponentHandle_t tip_ = vr::k_ulInvalidInputComponentHandle;  // /pose/tip: the laser
+    bool game_laser_aim_ = true;  // game_laser: in a game /pose/tip = Meta's pointer ray (else the device pose)
+    bool point_click_ = false;    // pointing_click: pointing also presses the thumbstick (else only touches it)
     bool tip_ok_ = false;
+    vr::VRInputComponentHandle_t grip_ = vr::k_ulInvalidInputComponentHandle, xr_grip_ = vr::k_ulInvalidInputComponentHandle,
+                                 xr_aim_ = vr::k_ulInvalidInputComponentHandle;
+    bool xr_ok_ = false;
+    Vec3 grip_offset_mm_{0, 0, 0}, grip_turn_deg_{0, 0, 0};
     bool last_pt_ = false, pt_active_ = false;  // passthrough press (in update)
     std::chrono::steady_clock::time_point pt_start_{};
     int prio_tracked_ = 1000, prio_lost_ = -1000, prio_current_ = 0x7fffffff;
@@ -1254,7 +1315,9 @@ private:
         send_scalar(swipe_x_, x);
         send_scalar(swipe_y_, y);
         bool point = (g & wire::kIndexPoint) != 0;
-        send_bool(swipe_click_, point);
+        // Pointing presses the thumbstick only with pointing_click = 1 (Steam Link's way). Off by default: a stick
+        // press while pointing set off other apps' stick-click shortcuts (Framecorder's clip, users 2026-12-08).
+        send_bool(swipe_click_, point && point_click_);
         send_bool(swipe_touch_, point);
         uint8_t fresh = g & ~last_gestures_ & ~wire::kIndexPoint;
         if (fresh)
@@ -1868,6 +1931,8 @@ private:
                                        static_cast<float>(cfg_.get_double("swipe_accel_start", 0.4)));
             hands_[s]->set_render_model(cfg_.get_string(std::string("render_model_") + (s ? "right" : "left"), model));
             std::string dp = cfg_.get_string("device_pose", "auto");
+            hands_[s]->set_game_laser(cfg_.get_string("game_laser", "pointer") != "hand");
+            hands_[s]->set_point_click(cfg_.get_int("pointing_click", 0) != 0);
             auto v3 = [&](const char* key) {
                 Vec3 v{0, 0, 0};
                 std::sscanf(cfg_.get_string(key, "0 0 0").c_str(), "%f %f %f", &v.x, &v.y, &v.z);
@@ -1876,6 +1941,7 @@ private:
             hands_[s]->set_device_pose(dp == "aim" ? HandDevice::DeviceMode::Aim : dp == "index" ? HandDevice::DeviceMode::Index
                                                                                                 : HandDevice::DeviceMode::Auto,
                                        v3("index_pose_offset"), v3("index_pose_turn"));
+            hands_[s]->set_grip(v3("grip_offset"), v3("grip_turn"));
         }
         log("hand settings: smoothing %s (Meta's %s preset), skeleton lengths %s", smooth ? "on" : "off", preset.c_str(),
             lengths.c_str());

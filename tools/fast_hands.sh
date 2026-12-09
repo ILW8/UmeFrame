@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
-# fast_hands.sh: switch XRService's tracking cameras between normal (scene + controller frames, 30 a second each)
-# and fast hands (no controller frames, 90 a second; controllers don't track). Test helper for the fast-hands branch.
+# fast_hands.sh: Fast hands, more camera frames for hand tracking. 60 keeps the controllers (XRService's controller
+# mode at a 60 Hz SLAM rate: scene frames every 16.7 ms on the lower cameras plus 30 controller frames); 90 is SLAM
+# only (no controller frames, so controllers don't track) for the most hand frames. off = the Frame's normal 30 + 30.
+# (45 was dropped 2026-12-09: controller mode ignores that rate; `on 45` still gives 1.1.x's SLAM-only 45.)
 #
-#   fast_hands.sh on [45|60|90]  add our two keys to XRServiceSettings.json (default 90) and restart XRService
-#                                (SteamVR and games stay up; head tracking pauses ~10-15 s while it starts again)
-#   fast_hands.sh off       remove them and restart XRService
+#   fast_hands.sh set off|60|90   what the settings page runs. Saves the choice (~/.config/frame-hand-tracking/
+#                           fast_hands) and switches live through camtap, inside XRService (head tracking keeps going;
+#                           camtap applies the saved choice again whenever XRService starts). If camtap can't (camtap
+#                           off, or an XRService build it doesn't know), XRService's settings file is used instead and
+#                           XRService restarted (head tracking pauses ~10-15 s). Also clears what 1.1.x left in that file.
+#   fast_hands.sh on [45|60|90]  the settings-file way only (default 90), with a restart of XRService
+#   fast_hands.sh off       remove our keys from the settings file and restart XRService
 #   fast_hands.sh status    what the file says, and what XRService and the tracker are doing
 #   fast_hands.sh log       recent camera / controller lines from XRService and the tracker -> ~/fast_hands_log.txt
 #   add --no-restart to on/off to only change the file (it takes effect at XRService's next start), or --steamvr
@@ -15,6 +21,9 @@
 # file is kept. The first `on` saves the file as it was to ~/.config/frame-hand-tracking/XRServiceSettings.before.json.
 set -euo pipefail
 F="$HOME/.config/openvr/config/cv/xrservice/XRServiceSettings.json"
+STATE="$HOME/.config/frame-hand-tracking/fast_hands"
+FIFO="/run/user/$(id -u)/fht-camtap.ctl"
+CTLLOG="/run/user/$(id -u)/fht-camtap.ctl.log"
 BACKUP="$HOME/.config/frame-hand-tracking/XRServiceSettings.before.json"
 LOGS="$HOME/.local/share/Steam/logs"
 cmd="${1:-status}"
@@ -23,24 +32,25 @@ xrs_only=1
 rate=90
 for a in "${@:2}"; do
     case "$a" in
-        --no-restart) restart=0 ;; --steamvr) xrs_only=0 ;; --xrservice-only) xrs_only=1 ;; 45|60|90) rate="$a" ;;
+        --no-restart) restart=0 ;; --steamvr) xrs_only=0 ;; --xrservice-only) xrs_only=1 ;; 45|60|90|off) rate="$a" ;;
         *) echo "unknown option $a"; exit 2 ;;
     esac
 done
 case "$rate" in 45) FPSMODE=2 ;; 60) FPSMODE=3 ;; *) FPSMODE=4 ;; esac
+case "$rate" in 60) STREAMMODE=4 ;; *) STREAMMODE=0 ;; esac  # 60 keeps the controllers
 
 edit() {  # $1 = on | off
     mkdir -p "$(dirname "$BACKUP")"
     [ -f "$F" ] || echo '{}' > "$F"
     [ "$1" = on ] && [ ! -f "$BACKUP" ] && cp "$F" "$BACKUP"
-    python3 - "$F" "$1" "$FPSMODE" <<'EOF'
+    python3 - "$F" "$1" "$FPSMODE" "$STREAMMODE" <<'EOF'
 import json, sys
-p, mode, fps_mode = sys.argv[1], sys.argv[2], int(sys.argv[3])
+p, mode, fps_mode, stream_mode = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 d = json.load(open(p))
 c = d.setdefault("captureSessionSettings", {})
 t = c.setdefault("trackingCameras", {})
 if mode == "on":
-    t["streamingMode"] = 0      # SLAM only: no controller frames
+    t["streamingMode"] = stream_mode   # 0 = SLAM only (no controller frames), 4 = with controller frames
     t["slamFrameFPSMode"] = fps_mode   # 2 = 45 a second, 3 = 60, 4 = 90
 else:
     t.pop("streamingMode", None)
@@ -84,6 +94,7 @@ switch() {  # $1 = on | off. XRService may write its settings file when it quits
 latest_log() { ls -t "$LOGS"/XRService-*.log 2>/dev/null | head -1; }
 
 status() {
+    echo "== choice: $(cat "$STATE" 2>/dev/null || echo 'none saved') (camtap $( [ -p "$FIFO" ] && echo listening || echo 'not listening'))"
     echo "== file: $F"
     python3 -c "import json,sys; t=json.load(open(sys.argv[1])).get('captureSessionSettings',{}).get('trackingCameras',{}); print('   fast hands keys:', {k:t[k] for k in ('streamingMode','slamFrameFPSMode') if k in t} or 'none (normal)')" "$F" 2>/dev/null || echo "   (no file)"
     echo "== XRService: pid $(pidof XRService || echo 'not running'), log $(basename "$(latest_log)")"
@@ -92,7 +103,37 @@ status() {
     journalctl --user -u fht-trackerd --since "10 min ago" --no-pager 2>/dev/null | grep -E "fast camera mode|dark frames are back|XRService (dis)?connected" | tail -4 | sed 's/^/   /'
 }
 
+live() {  # live <off|60|90>: through camtap; 0 if it switched
+    [ -p "$FIFO" ] || return 1
+    local before; before=$(wc -l < "$CTLLOG" 2>/dev/null || echo 0)
+    timeout 2 bash -c 'printf "%s\n" "$1" > "$2"' _ "fast $1" "$FIFO" || return 1
+    for _ in $(seq 1 20); do
+        sleep 0.1
+        local out; out=$(tail -n +"$((before + 1))" "$CTLLOG" 2>/dev/null || true)
+        if grep -q "refused" <<<"$out"; then echo "$out"; return 1; fi
+        if grep -q "done in" <<<"$out"; then echo "$out"; return 0; fi
+    done
+    return 1
+}
+
+set_choice() {  # set_choice <off|60|90>
+    mkdir -p "$(dirname "$STATE")" && printf '%s\n' "$1" > "$STATE"
+    if live "$1"; then
+        # Switched live: what 1.1.x put in XRService's settings file would only come back at its next start (and be
+        # switched again by camtap), so it's cleared now, without a restart.
+        [ -f "$F" ] && grep -q '"slamFrameFPSMode"' "$F" && edit off >/dev/null
+        echo "Fast hands: $1 (switched live)"
+        return
+    fi
+    echo "camtap couldn't switch live (camtap off, or an XRService it doesn't know): using XRService's settings file"
+    if [ "$1" = off ]; then switch off; else switch on; fi
+}
+
 case "$cmd" in
+    set)
+        case "$rate" in off|60|90) ;; *) echo "set off|60|90"; exit 2 ;; esac
+        [ $# -ge 2 ] || { echo "set off|60|90"; exit 2; }
+        set_choice "$rate" ;;
     on|off) switch "$cmd" ;;
     status) status ;;
     log)

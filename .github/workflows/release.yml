@@ -24,8 +24,26 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: sudo apt-get update && sudo apt-get install -y cmake g++ patchelf file git libfreetype-dev libegl-dev  # last two: fht_settings
+        run: sudo apt-get update && sudo apt-get install -y cmake g++ patchelf file git libfreetype-dev libegl-dev ccache  # freetype, egl: fht_settings
+      # Caches (2026-12-09: a release took ~6 min, mostly rebuilding ncnn (~2.5 min) and everything (~2 min) each time).
+      # ncnn and ONNX Runtime are pinned, so they're kept until their pins change; ccache keeps compiled objects, so
+      # only what changed is compiled again. The outputs are the same as without the caches.
+      - uses: actions/cache@v4
+        id: ort-cache
+        with:
+          path: ort
+          key: ort-aarch64-${{ env.ORT_VERSION }}
+      - uses: actions/cache@v4
+        with:
+          path: ncnn
+          key: ncnn-aarch64-${{ hashFiles('installer/build_ncnn.sh') }}
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-frame-${{ github.sha }}
+          restore-keys: ccache-frame-
       - name: ONNX Runtime (aarch64)
+        if: steps.ort-cache.outputs.cache-hit != 'true'
         run: |
           set -e
           t=onnxruntime-linux-aarch64-$ORT_VERSION
@@ -49,9 +67,13 @@ jobs:
         run: bash installer/build_ncnn.sh $PWD/ncnn
       - name: Build
         run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR=$PWD/ort -DFHT_NCNN_DIR=$PWD/ncnn | tee cmake.log
+          export CCACHE_DIR=$HOME/.cache/ccache CCACHE_MAXSIZE=500M CCACHE_BASEDIR=$PWD CCACHE_NOHASHDIR=1
+          ccache -z
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DFHT_ONNXRUNTIME_DIR=$PWD/ort -DFHT_NCNN_DIR=$PWD/ncnn \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache | tee cmake.log
           grep -q "model backends: ncnn" cmake.log  # the tracker must have ncnn (umetrack_backbone = ncnn_int8)
           cmake --build build -j$(nproc)
+          ccache -s | grep -iE "hits|misses" || true
       - name: Tests
         run: |
           ./build/fht_tests
@@ -127,6 +149,9 @@ jobs:
           python3 release/build_release.py --version "$(cat dist/VERSION)" --frame-bundle dist/fht-frame.tar.gz \
             --uv-windows uvw/uv.exe --uv-linux uvl/uv --pc-driver-windows pc-windows/fht --pc-driver-linux pc-linux/fht \
             --out out
+          # The Frame part on its own too, under fixed names, for installing from the Frame itself
+          # (README: curl .../releases/latest/download/frame_install.sh and fht-frame.tar.gz).
+          cp dist/fht-frame.tar.gz installer/frame_install.sh out/
           ls -l out
       - uses: actions/upload-artifact@v4
         with:

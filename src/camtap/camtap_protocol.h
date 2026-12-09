@@ -50,6 +50,8 @@ inline uint32_t luma_stride(const BufferMsg& b) {
 }
 
 // Socket path: fixed per user so it doesn't depend on XRService's environment.
+#ifndef _WIN32  // (the tests include this header on Windows too)
 inline void socket_path(char* out, size_t n) { std::snprintf(out, n, "/run/user/%u/fht-camtap.sock", (unsigned)getuid()); }
+#endif
 
 }  // namespace fht::camtap

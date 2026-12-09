@@ -128,6 +128,7 @@ struct Track {
     // this frame's work
     std::vector<CropCamera> crops;
     std::vector<int> crop_cams;
+    std::vector<int> prev_cams;  // the cameras the last network run used (for the log)
     std::vector<float> pixels;
 };
 
@@ -217,7 +218,16 @@ public:
         shape_target_ = std::max(0, cfg.get_int("hand_shape_samples", 200));
         // Once the hand shape check has its samples: 1 = set each digit's length from it (and, with
         // umetrack_hand_scale = auto, the hand's size too, in place of the sizing network); 0 = only log it.
-        shape_auto_ = cfg.get_bool("hand_shape_auto", true);
+        // hand_shape_auto: size (default) = the measurement sets only the hand's size, the proportions stay Meta's
+        // default profile, as Meta's runtime does (one scale, never per-finger lengths: its pose network bends the
+        // fingers for those proportions). shape = finger lengths too (the old 1; a run that measured the thumb
+        // short left a nub of a thumb and ring pinches that didn't close, Minty 2026-12-09). 0 = log only.
+        // "1" reads as size: it was the default in every config written before.
+        {
+            std::string m = cfg.get_string("hand_shape_auto", "size");
+            shape_auto_ = !(m == "0" || m == "off" || m == "false");
+            shape_digits_ = m == "shape" || m == "full";
+        }
         debug_dir_ = cfg.get_path("umetrack_debug_dir", "");
         still_test_ = cfg.get_bool("umetrack_still_test", false);
         calib_dir_ = cfg.get_path("umetrack_calib_dir", "");
@@ -531,6 +541,9 @@ public:
                 continue;
             }
             t.lost_views = 0;
+            ++stats_.net_frames;
+            if (!t.prev_cams.empty() && t.crop_cams != t.prev_cams) ++stats_.cam_changes;
+            t.prev_cams = t.crop_cams;
         }
         stats_.crop_ms += ms_since(t_crop);
 
@@ -1503,7 +1516,7 @@ private:
         std::array<float, 5> k = digits_;
         std::string changed;
         static const char* names[5] = {"thumb", "index", "middle", "ring", "little"};
-        for (int d = 0; d < 5; ++d) {
+        for (int d = 0; d < 5 && shape_digits_; ++d) {
             if (d == 2 || (d == 0 && thumb_scale_ != 1.0f)) continue;
             float rel = shape_median(2 + d) / (model[2 + d] * 1000.0f) / middle;
             if (std::fabs(rel - 1.0f) < 0.05f) continue;
@@ -1520,7 +1533,8 @@ private:
         }
         skel_ = generic_.scaled(scale_).with_digits(digits_);
         std::fprintf(stderr, "fht-trackerd: umetrack: hand shape applied: size %.2f x generic (%s), digits: %s\n", scale_,
-                     auto_scale_ ? "from the measurement" : "umetrack_hand_scale, unchanged", changed.empty() ? "unchanged" : changed.c_str());
+                     auto_scale_ ? "from the measurement" : "umetrack_hand_scale, unchanged",
+                     !shape_digits_ ? "Meta's proportions (hand_shape_auto = size)" : changed.empty() ? "unchanged" : changed.c_str());
     }
 
     // MediaPipe landmark model on the camera that sees the hand best: presence 0-1, or -1 if it couldn't run.
@@ -1772,6 +1786,9 @@ private:
         if (guess_seeds_ && (stats_.guesses_kept || stats_.guesses_rejected))
             std::fprintf(stderr, "fht-trackerd: umetrack: Meta's detector finds: %d became hands, %d weren't hands\n",
                          stats_.guesses_kept, stats_.guesses_rejected);
+        if (stats_.net_frames)
+            std::fprintf(stderr, "fht-trackerd: umetrack: the cameras a hand was seen with changed on %d%% of network runs (x%d)\n",
+                         100 * stats_.cam_changes / stats_.net_frames, stats_.net_frames);
         if (frame_n_[0] + frame_n_[1] > 0)
             std::fprintf(stderr, "fht-trackerd: umetrack: tracking frames while a search ran %.1f ms avg / %.1f max (x%d), "
                                  "with none %.1f ms avg / %.1f max (x%d)\n",
@@ -1803,7 +1820,7 @@ private:
         double emm_ms = 0;
         int frames = 0, checks = 0, searches = 0, seeds = 0, drops = 0, relabels = 0, refound = 0, bridged = 0, hidden = 0,
             out_of_reach = 0, dupes = 0, hidden_dropped = 0, half_skipped = 0, low_skipped = 0, hand_frames = 0, near_controller = 0, strayed = 0,
-            rest_skipped = 0;
+            rest_skipped = 0, net_frames = 0, cam_changes = 0;
     } stats_;
 
     HandSkeleton skel_, generic_;
@@ -1814,6 +1831,7 @@ private:
     float scale_ = 1.0f;        // current size, x the generic hand
     std::array<float, 5> digits_{1, 1, 1, 1, 1};  // each digit's length, x the generic hand's (thumb first)
     bool shape_auto_ = true, shape_applied_ = false;  // hand_shape_auto; the measurement set the size
+    bool shape_digits_ = false;                        // hand_shape_auto = shape: finger lengths too
     // Hand shape measurement (hand_shape_samples): per sample, the lengths from shape_lengths().
     int shape_target_ = 200, shape_rejected_ = 0, shape_turn_ = 0;
     std::vector<std::array<float, 7>> shape_;
