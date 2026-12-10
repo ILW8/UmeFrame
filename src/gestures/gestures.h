@@ -124,16 +124,18 @@ struct DashboardSettings {
     float palm_angle_deg = 35;
     float min_openness = 0.7f;
     int hold_ms = 250;
+    bool double_pinch = false;    // two pinches instead of one held for hold_ms
+    int double_pinch_ms = 600;    // the second starts at most this long after the first
     static DashboardSettings from(const Config& c);
 };
 
 // Palm towards the eyes with the other fingers open = "armed" (hide the laser pointer, show a hint).
-// A pinch held for hold_ms while armed fires once.
+// A pinch held for hold_ms while armed fires once; with double_pinch, the second of two pinches does.
 class DashboardGesture {
 public:
     explicit DashboardGesture(DashboardSettings s = {}) : s_(s) {}
     void set_settings(DashboardSettings s) { s_ = s; }
-    void reset() { armed_ = false; holding_ = false; fired_ = false; }
+    void reset() { armed_ = false; holding_ = false; fired_ = false; waiting_ = false; }
     // Returns true on the frame the dashboard should toggle.
     bool update(const HandState& hand, const Pose& head, const PinchResult& pinch);
     bool armed() const { return armed_; }
@@ -144,10 +146,12 @@ public:
 
 private:
     bool applies_to(Side side) const;
+    bool update_double(int64_t t_ns, const PinchResult& pinch);
     DashboardSettings s_;
     bool armed_ = false;
     bool holding_ = false;
     bool fired_ = false;
+    bool waiting_ = false;  // double pinch: the first pinch was made, the second may follow
     int64_t hold_start_ = 0;
 };
 

@@ -271,6 +271,8 @@ DashboardSettings DashboardSettings::from(const Config& c) {
     s.palm_angle_deg = static_cast<float>(c.get_double("dashboard_palm_angle_deg", s.palm_angle_deg));
     s.min_openness = static_cast<float>(c.get_double("dashboard_min_openness", s.min_openness));
     s.hold_ms = c.get_int("dashboard_hold_ms", s.hold_ms);
+    s.double_pinch = c.get_bool("dashboard_double_pinch", s.double_pinch);
+    s.double_pinch_ms = c.get_int("dashboard_double_pinch_ms", s.double_pinch_ms);
     return s;
 }
 
@@ -304,16 +306,20 @@ bool DashboardGesture::update(const HandState& hand, const Pose& head, const Pin
         reset();
         return false;
     }
+    if (waiting_ && hand.timestamp_ns - hold_start_ > int64_t(s_.double_pinch_ms) * 1000000) waiting_ = false;
+    const bool busy = holding_ || waiting_;
     // While holding the pinch, allow 10 degrees more so a small wobble doesn't cancel it.
-    float angle = s_.palm_angle_deg + (holding_ ? 10.0f : 0.0f);
+    float angle = s_.palm_angle_deg + (busy ? 10.0f : 0.0f);
     bool facing = palm_faces(hand, head, angle);
     // Openness only gates arming; once you start pinching, the hand naturally closes a little.
-    armed_ = facing && (holding_ || openness(hand) >= s_.min_openness);
+    armed_ = facing && (busy || openness(hand) >= s_.min_openness);
     if (!armed_) {
         holding_ = false;
         fired_ = false;
+        waiting_ = false;
         return false;
     }
+    if (s_.double_pinch) return update_double(hand.timestamp_ns, pinch);
     if (!pinch.click) {
         holding_ = false;
         fired_ = false;
@@ -328,6 +334,24 @@ bool DashboardGesture::update(const HandState& hand, const Pose& head, const Pin
         fired_ = true;
         return true;
     }
+    return false;
+}
+
+bool DashboardGesture::update_double(int64_t t_ns, const PinchResult& pinch) {
+    if (!pinch.click) {
+        holding_ = false;
+        return false;
+    }
+    // Still the same pinch. One that tracking lost for a moment is "pressed" again when it comes back, but holding_
+    // is only cleared by a hand seen letting go, so it isn't taken for a second pinch.
+    if (holding_ || !pinch.pressed) return false;
+    holding_ = true;
+    if (waiting_) {
+        waiting_ = false;
+        return true;
+    }
+    waiting_ = true;
+    hold_start_ = t_ns;
     return false;
 }
 
