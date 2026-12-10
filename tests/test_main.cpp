@@ -891,6 +891,94 @@ static void test_processor_hybrid_pinch() {
     CHECK((f.buttons & wire::kIndexPinch) == 0);
 }
 
+static void test_dashboard_double_pinch() {
+    DashboardSettings s;
+    s.hold_ms = 100;
+    s.double_pinch = true;
+    s.double_pinch_ms = 600;
+    Pose head;
+    HandState open = flat_hand(Side::Left, {0, 0, -0.4f}, 0);
+    float a = -3.14159265f / 4;
+    open.joints[static_cast<int>(Joint::Palm)].pose.orientation = {std::cos(a), std::sin(a), 0, 0};
+    HandState away = open;
+    away.joints[static_cast<int>(Joint::Palm)].pose.orientation = {1, 0, 0, 0};
+
+    // Plays a pattern at 30 frames a second: 'o' open, 'p' pinching, 'x' hand lost, 'a' / 'A' palm turned away,
+    // open / pinching. Returns how often it fired. A pinch seen again after the hand was lost counts as pressed
+    // again, as the pinch rule does it.
+    auto play = [&](const std::string& pattern, int* fired_at = nullptr) {
+        DashboardGesture g(s);
+        bool was = false;
+        int fires = 0;
+        for (size_t i = 0; i < pattern.size(); ++i) {
+            if (pattern[i] == 'x') {
+                was = false;
+                continue;
+            }
+            HandState h = pattern[i] == 'a' || pattern[i] == 'A' ? away : open;
+            h.timestamp_ns = 1'000'000'000LL + int64_t(i) * 33'333'333LL;
+            PinchResult p;
+            p.click = pattern[i] == 'p' || pattern[i] == 'A';
+            p.strength = p.click ? 1.0f : 0.0f;
+            p.pressed = p.click && !was;
+            p.released = !p.click && was;
+            was = p.click;
+            if (g.update(h, head, p)) {
+                ++fires;
+                if (fired_at) *fired_at = int(i);
+            }
+        }
+        return fires;
+    };
+    auto rep = [](char c, int n) { return std::string(size_t(n), c); };
+
+    int at = -1;
+    CHECK(play("oopppoooppp", &at) == 1);                         // two pinches: fires once ...
+    CHECK(at == 8);                                                // ... as the second one starts
+    CHECK(play("oo" + rep('p', 60) + "oo") == 0);                  // one pinch, however long it's held
+    CHECK(play("ooppp" + rep('o', 30) + "ppp" + rep('o', 30)) == 0);  // too far apart
+    CHECK(play("ooppp" + rep('o', 30) + "pppoooppp") == 1);        // a late pinch starts a new pair
+    CHECK(play("oo" + rep('p', 30) + "oooppp") == 0);              // a long hold, let go, then a pinch
+    CHECK(play("oopppoooppp" + rep('p', 30) + "oo") == 1);         // holding on after the second does nothing more
+    CHECK(play("oopppoopppoopp") == 1);                            // three fire once
+    CHECK(play("oopppoopppoopppoopp") == 2);                       // four are two pairs
+    CHECK(play("ooppxxppp") == 0);                                 // one pinch that tracking lost for a moment
+    CHECK(play("ooppxxppoopp") == 1);                              // and it still counts as the first of two
+    CHECK(play("oopppaappp") == 0);                                // palm turned away in between
+    CHECK(play("aaAAAoooppp") == 0);                               // the first has to be made palm-up too ...
+    CHECK(play("aaAAApppoooppp") == 0);                            // ... from its start
+
+    // Through the processor, as the tracker runs it: one held pinch does nothing, two press the system button once,
+    // and neither clicks the laser.
+    const float pi = 3.14159265f;
+    Pose lp{{-0.05f, -0.12f, -0.35f}, aa({0, 1, -1}, pi)};
+    Config cfg;
+    cfg.set("dashboard_double_pinch", "1");
+    auto presses = [&](const std::string& pattern, bool* clicked) {
+        HandProcessor proc(Side::Left);
+        proc.configure(cfg);
+        int n = 0;
+        bool last = false;
+        for (size_t i = 0; i < pattern.size(); ++i) {
+            int64_t t = 1'000'000'000LL + int64_t(i) * 33'333'333LL;
+            HandState h = make_synthetic_hand(Side::Left, lp, {pattern[i] == 'p' ? 1.0f : 0.0f, 0.1f}, t);
+            h.gesture_model = true;
+            if (pattern[i] == 'x') h.tracked = false;
+            uint8_t b = proc.process(h, head).buttons;
+            bool sys = (b & wire::kSystem) != 0;
+            n += sys && !last;
+            last = sys;
+            *clicked |= (b & wire::kIndexPinch) != 0;
+        }
+        return n;
+    };
+    bool clicked = false;
+    CHECK(presses(rep('o', 10) + rep('p', 30) + rep('o', 20), &clicked) == 0);
+    CHECK(presses(rep('o', 10) + "pppp" + "ooooo" + "pppp" + rep('o', 20), &clicked) == 1);
+    CHECK(presses(rep('o', 10) + "pppp" + "xxx" + "pppp" + rep('o', 20), &clicked) == 0);
+    CHECK(!clicked);
+}
+
 static void test_processor_dashboard() {
     // Same pose as `fht_fakehand --mode dashboard`: left hand up, palm to the eyes, pinching.
     const float pi = 3.14159265f;
@@ -1983,6 +2071,7 @@ int main() {
     test_meta_pinch();
     test_aim();
     test_dashboard();
+    test_dashboard_double_pinch();
     test_one_euro();
     test_synthetic_hand();
     test_skeleton();
